@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0-beta.2
+
+### Fixed
+- **The plugin did not load without LuckPerms** (`NoClassDefFoundError: net/luckperms/api/node/Node`). All LuckPerms code now lives in its own class that is only loaded when LuckPerms is installed. Without LuckPerms everything works except automatic rank demotion.
+
 ## 1.1.0
 
 ### New
