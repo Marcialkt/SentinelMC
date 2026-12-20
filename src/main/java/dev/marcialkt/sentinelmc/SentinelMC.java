@@ -74,7 +74,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private final Map<UUID, Location> frozenAt    = new ConcurrentHashMap<>();
     private final Map<UUID, GameMode> prevGM       = new ConcurrentHashMap<>();
     // pendingInput: adminUUID → { "type", "target" }
-    // types: "ban" | "staffwarn" | "note"
+    // types: "ban" | "staffwarn" | "note"  ("ban" also stores the length in ms as a 3rd value)
     private final Map<UUID, String[]> pendingInput = new ConcurrentHashMap<>();
 
     private boolean chatLocked  = false;
@@ -105,6 +105,14 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private static final String T_SWPROFILE = "§0Sentinel · SW: ";
     private static final String T_RANKPICK  = "§0Sentinel · Demote: ";
     private static final String T_AUDIT     = "§0Sentinel · Audit Log";
+    private static final String T_BANTIME   = "§0Sentinel · Ban Length: ";
+    private static final String T_BANCONF   = "§0Sentinel · Confirm Ban: ";
+
+    /** Ban length buttons: inventory slot → duration text (see Durations) and label. */
+    private static final int[]    BAN_SLOTS  = {10, 11, 12, 13, 14};
+    private static final String[] BAN_TOKENS = {"10m", "1h", "1d", "7d", "30d"};
+    private static final String[] BAN_LABELS = {"10 minutes", "1 hour", "1 day", "7 days", "30 days"};
+    private static final int      BAN_PERM_SLOT = 16;
 
     // ══════════════════════════════════════════════════════════════════════════
     //  LIFECYCLE
@@ -581,8 +589,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 "§7Status: " + (t != null ? "§aONLINE" : "§cOFFLINE")));
 
         // Always available (works offline)
-        inv.setItem(10, item(Material.RED_BANNER,  "§4§lBAN", "§7Permanent or temporary ban.",
-                "§7Type e.g. §f7d Griefing §7for 7 days,", "§7or just the reason for permanent.", "§8Works while offline."));
+        inv.setItem(10, item(Material.RED_BANNER,  "§4§lBAN", "§7Temporary or permanent ban.",
+                "§7You choose the length next.", "§8Works while offline."));
         inv.setItem(11, item(Material.MILK_BUCKET, "§a§lUNBAN",          "§7Remove from blacklist.", "§8Works while offline."));
 
         if (t != null) {
@@ -733,6 +741,39 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     //  GUI — AUDIT LOG (async)
     // ══════════════════════════════════════════════════════════════════════════
 
+    // ══════════════════════════════════════════════════════════════════════════
+    //  GUI — BAN LENGTH + PERMANENT BAN CONFIRMATION
+    // ══════════════════════════════════════════════════════════════════════════
+
+    private void openBanLength(Player admin, String target) {
+        if (target.equalsIgnoreCase(admin.getName())) {
+            admin.sendMessage(prefix + "§cYou can't ban yourself.");
+            return;
+        }
+        Inventory inv = Bukkit.createInventory(null, 27, T_BANTIME + target);
+        fill(inv, glass(Material.RED_STAINED_GLASS_PANE));
+        stripe(inv, Material.BLACK_STAINED_GLASS_PANE, 0, 8);
+        inv.setItem(4, skull(target, "§4§lBan " + target, "§7Step 1: choose how long.", "§7Step 2: type the reason in chat."));
+        for (int i = 0; i < BAN_SLOTS.length; i++) {
+            inv.setItem(BAN_SLOTS[i], item(Material.CLOCK, "§e§l" + BAN_LABELS[i].toUpperCase(Locale.ROOT),
+                    "§7Ban §f" + target + " §7for §f" + BAN_LABELS[i] + "§7.", "§8▸ Click, then type the reason"));
+        }
+        inv.setItem(BAN_PERM_SLOT, item(Material.BARRIER, "§4§lPERMANENT",
+                "§7Ban §f" + target + " §7forever.", "§cYou will be asked to confirm.", "§8▸ Click"));
+        inv.setItem(22, item(Material.ARROW, "§7« Back"));
+        admin.openInventory(inv);
+    }
+
+    private void openBanConfirm(Player admin, String target) {
+        Inventory inv = Bukkit.createInventory(null, 27, T_BANCONF + target);
+        fill(inv, glass(Material.GRAY_STAINED_GLASS_PANE));
+        inv.setItem(4, skull(target, "§4§lPermanently ban " + target + "?", "§7This ban never expires.", "§7Only an Unban removes it."));
+        inv.setItem(11, item(Material.RED_CONCRETE, "§4§lYES, BAN PERMANENTLY", "§8▸ Click, then type the reason"));
+        inv.setItem(15, item(Material.LIME_CONCRETE, "§a§lNO, GO BACK", "§7Choose a shorter ban instead."));
+        admin.openInventory(inv);
+        sfx(admin, Sound.BLOCK_NOTE_BLOCK_BASS, 1f, 0.6f);
+    }
+
     private void openAuditLog(Player admin) {
         admin.sendMessage(prefix + "§7Loading audit log...");
         async(() -> {
@@ -875,7 +916,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             String target = title.substring(T_PUNISH.length());
             Player t = Bukkit.getPlayer(target);
             if (m == Material.ARROW)       { openDossier(p, target); return; }
-            if (m == Material.RED_BANNER)  { requestInput(p, "ban", target); p.closeInventory(); return; }
+            if (m == Material.RED_BANNER)  { openBanLength(p, target); return; }
             if (m == Material.MILK_BUCKET) { doUnban(target, p); return; }
             if (t == null) { p.sendMessage(prefix + "§c" + target + " went offline."); return; }
 
@@ -936,6 +977,28 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             if (rankHierarchy.contains(rank)) { executeDemotion(target, rank, p); p.closeInventory(); }
         }
 
+        // ── BAN LENGTH ────────────────────────────────────────────────────────
+        else if (title.startsWith(T_BANTIME)) {
+            String target = title.substring(T_BANTIME.length());
+            int slot = e.getRawSlot();
+            if (m == Material.ARROW)       { openPunishMenu(p, target); return; }
+            if (slot == BAN_PERM_SLOT)     { openBanConfirm(p, target); return; }
+            for (int i = 0; i < BAN_SLOTS.length; i++) {
+                if (slot == BAN_SLOTS[i]) {
+                    p.closeInventory();
+                    requestBanReason(p, target, Durations.parse(BAN_TOKENS[i]), BAN_LABELS[i]);
+                    return;
+                }
+            }
+        }
+
+        // ── PERMANENT BAN CONFIRMATION ────────────────────────────────────────
+        else if (title.startsWith(T_BANCONF)) {
+            String target = title.substring(T_BANCONF.length());
+            if (m == Material.RED_CONCRETE)  { p.closeInventory(); requestBanReason(p, target, 0, "permanent"); return; }
+            if (m == Material.LIME_CONCRETE) { openBanLength(p, target); }
+        }
+
         // ── AUDIT LOG ─────────────────────────────────────────────────────────
         else if (title.equals(T_AUDIT)) {
             if (m == Material.ARROW) openHub(p);
@@ -946,14 +1009,13 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     //  MODERATION LOGIC
     // ══════════════════════════════════════════════════════════════════════════
 
-    /**
-     * Bans a player. The input can start with a duration: "7d Griefing" bans for 7 days,
-     * "Griefing" alone is permanent. Units: m (minutes), h (hours), d (days), w (weeks).
-     */
-    private void doBan(String target, String input, Player admin) {
-        String[] parts = input.trim().split("\\s+", 2);
-        long durationMs = Durations.parse(parts[0]);
-        String reason = (durationMs > 0 && parts.length > 1) ? parts[1] : input.trim();
+    /** Bans a player. durationMs = 0 means permanent. The length is chosen in the Ban Length menu. */
+    private void doBan(String target, String reasonInput, long durationMs, Player admin) {
+        if (target.equalsIgnoreCase(admin.getName())) {
+            admin.sendMessage(prefix + "§cYou can't ban yourself.");
+            return;
+        }
+        String reason = reasonInput.trim();
         if (reason.isEmpty()) reason = "No reason given";
         final String fReason = reason;
         final Long expires = durationMs > 0 ? System.currentTimeMillis() + durationMs : null;
@@ -1205,11 +1267,17 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private void requestInput(Player p, String type, String target) {
         pendingInput.put(p.getUniqueId(), new String[]{type, target});
         p.sendMessage(prefix + switch (type) {
-            case "ban"       -> "§cType the §lban reason §cfor §f" + target + "§c. Type §fcancel §cto abort.";
             case "staffwarn" -> "§6Type the §lstaff warn reason §6for §f" + target + "§6. Type §fcancel §6to abort.";
             case "note"      -> "§7Type the §lstaff note §7for §f" + target + "§7. Type §fcancel §7to abort.";
             default          -> "§7Enter text or type §fcancel§7:";
         });
+    }
+
+    private void requestBanReason(Player p, String target, long durationMs, String label) {
+        pendingInput.put(p.getUniqueId(), new String[]{"ban", target, Long.toString(durationMs)});
+        p.sendMessage(prefix + "§cBanning §f" + target + "§c. Length: §f" + label + "§c.");
+        p.sendMessage(prefix + "§7Now type the §creason §7in chat, for example: §fGriefing at spawn");
+        p.sendMessage(prefix + "§7Type §fcancel §7to stop without banning.");
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1228,7 +1296,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             if (msg.equalsIgnoreCase("cancel")) { p.sendMessage(prefix + "§7Action cancelled."); return; }
             if (!p.hasPermission(data[0].equals("staffwarn") ? "sentinel.owner" : "sentinel.use")) { noPerms(p); return; }
             switch (data[0]) {
-                case "ban"       -> doBan(data[1], msg, p);
+                case "ban"       -> doBan(data[1], msg, data.length > 2 ? Long.parseLong(data[2]) : 0L, p);
                 case "staffwarn" -> doAddStaffWarn(data[1], msg, p);
                 case "note"      -> doSetNote(data[1], msg, p);
             }

@@ -25,7 +25,7 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 
 | Action | Online | Offline |
 |--------|:------:|:-------:|
-| Ban (permanent or temporary, e.g. `7d`) | ✅ | ✅ |
+| Ban (10m, 1h, 1d, 7d, 30d or permanent) | ✅ | ✅ |
 | Unban | ✅ | ✅ |
 | Kick | ✅ | — |
 | Freeze (movement lock) | ✅ | — |
@@ -109,15 +109,14 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 > While spectating, `/sentinel` exits spectator mode and restores your previous gamemode.
 
 ### ⏳ Temporary bans
-When you click **Ban**, type the reason in chat. Start it with a duration to make the ban temporary:
+Click **Ban** on a player and pick how long:
 
-| You type | Result |
-|----------|--------|
-| `Griefing` | Permanent ban |
-| `30m Spam` | 30 minutes |
-| `12h Toxic chat` | 12 hours |
-| `7d Griefing` | 7 days |
-| `2w X-ray` | 2 weeks |
+| Button | Ban length |
+|--------|------------|
+| 10 minutes / 1 hour / 1 day / 7 days / 30 days | Temporary |
+| Permanent | Forever (asks you to confirm) |
+
+Then type the reason in chat, for example `Griefing at spawn`. Type `cancel` to stop.
 
 Expired bans are removed automatically the next time the player joins.
 
