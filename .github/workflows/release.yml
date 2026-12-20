@@ -1,0 +1,30 @@
+name: Release
+
+# Push a tag like v1.1.0 and GitHub builds the jar and publishes a release with it.
+# A tag with a dash, like v1.1.0-beta.1, becomes a pre-release (for testing first).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build plugin jar
+        run: ./gradlew build --no-daemon
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/libs/*.jar
+          body_path: CHANGELOG.md
+          # Tags with a dash (v1.2.0-beta.1) are marked as pre-releases
+          prerelease: ${{ contains(github.ref_name, '-') }}

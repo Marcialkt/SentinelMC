@@ -1,10 +1,11 @@
 # SentinelMC 🛡️
 ### The cleanest all-in-one moderation suite for Paper servers.
 
-[![Modrinth](https://img.shields.io/badge/Modrinth-SentinelMC-00AF5C?style=flat-square&logo=modrinth)](https://modrinth.com/plugin/SentinelModeration)
-[![Paper](https://img.shields.io/badge/Paper-1.20--1.21-F7CF0D?style=flat-square)](https://papermc.io)
-[![Java](https://img.shields.io/badge/Java-17+-blue?style=flat-square)](https://adoptium.net)
+[![Modrinth](https://img.shields.io/badge/Modrinth-SentinelMC-00AF5C?style=flat-square&logo=modrinth)](https://modrinth.com/plugin/sentinelmoderation)
+[![Paper](https://img.shields.io/badge/Paper-1.20.6--1.21.x-F7CF0D?style=flat-square)](https://papermc.io)
+[![Java](https://img.shields.io/badge/Java-21+-blue?style=flat-square)](https://adoptium.net)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square)](LICENSE)
+[![Build](https://github.com/Marcialkt/SentinelMC/actions/workflows/build.yml/badge.svg)](https://github.com/Marcialkt/SentinelMC/actions/workflows/build.yml)
 [![Author](https://img.shields.io/badge/Author-MarcialKT-purple?style=flat-square)](https://modrinth.com/user/MarcialKT)
 
 > **One command. Everything in a GUI. Zero TPS impact.**
@@ -24,7 +25,7 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 
 | Action | Online | Offline |
 |--------|:------:|:-------:|
-| Permanent Ban | ✅ | ✅ |
+| Ban (permanent or temporary, e.g. `7d`) | ✅ | ✅ |
 | Unban | ✅ | ✅ |
 | Kick | ✅ | — |
 | Freeze (movement lock) | ✅ | — |
@@ -45,7 +46,7 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 - **Vanish** — invisible to players, persists across reconnects
 - **Ghost Mode** — silently open any container without animation
 - **God Mode** — personal invincibility
-- **Social Spy** — monitor `/msg`, `/tell`, `/w`, `/r`
+- **Social Spy** — monitor `/msg`, `/tell`, `/w`, `/whisper`, `/r`, `/reply` and more
 - **Staff Chat** — private channel, one click to toggle
 
 ### 🎖️ Staff Warn System *(Owner only)*
@@ -63,13 +64,13 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 - Entity purge (drops, arrows, snowballs)
 
 ### 📋 Audit Log
-- Last 20 bans + staff warns in a single scrollable GUI
+- Last 20 bans (with expiry) + staff warns in a single GUI
 
 ---
 
 ## 📦 Installation
 
-1. Download `SentinelMC-1.0.0.jar`
+1. Download the latest `SentinelMC-x.y.z.jar` from [Releases](https://github.com/Marcialkt/SentinelMC/releases) or [Modrinth](https://modrinth.com/plugin/sentinelmoderation)
 2. Drop it in your server's `plugins/` folder
 3. **Restart** the server — do **not** use `/reload`
 4. Edit `plugins/SentinelMC/config.yml` with your rank names and preferences
@@ -99,11 +100,26 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 | Command | Description |
 |---------|-------------|
 | `/sentinel` | Open the moderation hub |
+| `/sentinel <player>` | Open that player's profile directly |
+| `/sentinel reload` | Reload `config.yml` (needs `sentinel.owner`, works from console) |
 | `/sen` | Alias |
 | `/mod` | Alias |
 | `/staff` | Alias |
 
 > While spectating, `/sentinel` exits spectator mode and restores your previous gamemode.
+
+### ⏳ Temporary bans
+When you click **Ban**, type the reason in chat. Start it with a duration to make the ban temporary:
+
+| You type | Result |
+|----------|--------|
+| `Griefing` | Permanent ban |
+| `30m Spam` | 30 minutes |
+| `12h Toxic chat` | 12 hours |
+| `7d Griefing` | 7 days |
+| `2w X-ray` | 2 weeks |
+
+Expired bans are removed automatically the next time the player joins.
 
 ---
 
@@ -149,8 +165,8 @@ messages:
 
 | | |
 |--|--|
-| **Server software** | Paper 1.20 – 1.21.x only |
-| **Java** | 17 or higher |
+| **Server software** | Paper 1.20.6 – 1.21.x only |
+| **Java** | 21 or higher |
 | **LuckPerms** | 5.x — optional (softdepend) |
 | **Spigot / CraftBukkit** | ❌ Not supported |
 
@@ -161,11 +177,15 @@ messages:
 ## 🏗️ Building from Source
 
 ```bash
-git clone https://github.com/MarcialKT/SentinelMC
+git clone https://github.com/Marcialkt/SentinelMC
 cd SentinelMC
-mvn clean package
-# Output: target/SentinelMC-1.0.0.jar
+./gradlew build          # Windows: gradlew.bat build
+# Output: build/libs/SentinelMC-<version>.jar
 ```
+
+Test it on a local Paper server with `./gradlew runServer`.
+
+Releases are built automatically: pushing a tag like `v1.1.0` makes GitHub Actions build the jar and attach it to a new release.
 
 ---
 
@@ -179,9 +199,15 @@ Please open a GitHub issue with:
 
 ---
 
+## 🤖 About this project
+
+SentinelMC is developed with the help of AI coding tools. Every change is reviewed and built by CI; if something breaks on your server, please open an issue.
+
+---
+
 ## 📄 License
 
-MIT — free to use, modify and distribute with attribution.
+[MIT](LICENSE) — free to use, modify and distribute with attribution.
 
 ---
 
