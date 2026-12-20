@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0-beta.3
+
+### Changed
+- **Choosing a ban length is now a menu.** Clicking Ban opens a screen with buttons: 10 minutes, 1 hour, 1 day, 7 days, 30 days or Permanent. Then you type the reason in chat (an example is shown). Before, the length had to be typed in front of the reason, and a plain reason became a permanent ban without warning.
+- A permanent ban asks for confirmation first.
+- You can no longer ban yourself.
+
 ## 1.1.0-beta.2
 
 ### Fixed
@@ -8,7 +15,7 @@
 ## 1.1.0
 
 ### New
-- **Temporary bans.** Start the ban reason with a duration (`30m`, `12h`, `7d`, `2w`) to ban for that long. Expired bans are lifted automatically on the next join. The audit log and player profile show when a ban ends, and the ban screen supports a new `%expires%` placeholder.
+- **Temporary bans** (chosen from a menu since beta.3). Expired bans are lifted automatically on the next join. The audit log and player profile show when a ban ends, and the ban screen supports a new `%expires%` placeholder.
 - `/sentinel <player>` opens a player's profile directly.
 - `/sentinel reload` reloads `config.yml` without restarting (needs `sentinel.owner`, works from console).
 - Tab completion for `/sentinel`.
