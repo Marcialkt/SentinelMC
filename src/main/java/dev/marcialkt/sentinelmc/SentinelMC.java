@@ -1,8 +1,5 @@
 package dev.marcialkt.sentinelmc;
 
-import net.luckperms.api.LuckPerms;
-import net.luckperms.api.LuckPermsProvider;
-import net.luckperms.api.node.types.InheritanceNode;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
@@ -58,7 +55,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private String version;
 
     // ── INTEGRATION ───────────────────────────────────────────────────────────
-    private LuckPerms luckPerms;
+    // Never a LuckPerms type here: see RankService. null when LuckPerms is missing.
+    private RankService ranks;
     private boolean lpEnabled = false;
 
     // ── DATABASE ──────────────────────────────────────────────────────────────
@@ -121,11 +119,13 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         // LuckPerms — soft depend, gracefully disabled if absent
         if (getServer().getPluginManager().getPlugin("LuckPerms") != null) {
             try {
-                luckPerms = LuckPermsProvider.get();
+                // Loaded by name so LuckPerms classes are only touched when the plugin exists
+                ranks = (RankService) Class.forName("dev.marcialkt.sentinelmc.LuckPermsHook")
+                        .getDeclaredConstructor().newInstance();
                 lpEnabled = true;
                 log(Level.INFO, "LuckPerms hooked successfully. Staff demotion is active.");
-            } catch (Exception ex) {
-                log(Level.WARNING, "LuckPerms found but hook failed: " + ex.getMessage());
+            } catch (Throwable ex) {
+                log(Level.WARNING, "LuckPerms found but hook failed: " + ex);
             }
         } else {
             log(Level.WARNING, "LuckPerms not found. Staff rank demotion will be disabled.");
@@ -1148,7 +1148,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     // ══════════════════════════════════════════════════════════════════════════
 
     private void executeDemotion(String targetName, String newRank, Player owner) {
-        if (!lpEnabled) {
+        if (!lpEnabled || ranks == null) {
             owner.sendMessage(prefix + "§cLuckPerms is not installed. Please change the rank manually with /lp.");
             return;
         }
@@ -1158,14 +1158,13 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 if (uuidStr == null) { sync(() -> owner.sendMessage(prefix + "§cPlayer not found in database.")); return; }
                 UUID targetUuid = UUID.fromString(uuidStr);
 
-                luckPerms.getUserManager().loadUser(targetUuid).thenAcceptAsync(user -> {
-                    if (user == null) { sync(() -> owner.sendMessage(prefix + "§cFailed to load LuckPerms user.")); return; }
-
-                    // Remove all known ranks, then assign new one
-                    rankHierarchy.forEach(r -> user.data().remove(InheritanceNode.builder(r).build()));
-                    user.data().add(InheritanceNode.builder(newRank).build());
-
-                    luckPerms.getUserManager().saveUser(user).thenRun(() -> sync(() -> {
+                ranks.setRank(targetUuid, newRank, List.copyOf(rankHierarchy)).whenComplete((ok, err) -> {
+                    if (err != null || !Boolean.TRUE.equals(ok)) {
+                        if (err != null) log(Level.WARNING, "Demotion failed: " + err);
+                        sync(() -> owner.sendMessage(prefix + "§cFailed to update the LuckPerms user."));
+                        return;
+                    }
+                    sync(() -> {
                         Player t = Bukkit.getPlayer(targetUuid);
                         if (t != null) {
                             t.sendMessage(""); t.sendMessage("§c§l⚠ YOU HAVE BEEN DEMOTED ⚠");
@@ -1193,7 +1192,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                                 } catch (SQLException ex) { ex.printStackTrace(); }
                             });
                         }
-                    }));
+                    });
                 });
             } catch (SQLException e) { e.printStackTrace(); }
         });
