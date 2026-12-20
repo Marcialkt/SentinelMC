@@ -17,6 +17,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build plugin jar
         run: ./gradlew build --no-daemon
+      - name: Check the main class does not need LuckPerms
+        # LuckPerms is optional. If SentinelMC.class references it, the plugin
+        # crashes on servers without LuckPerms (bug in 1.1.0-beta.1).
+        run: |
+          mkdir -p build/check && cd build/check
+          unzip -oq ../libs/*.jar
+          if javap -v dev/marcialkt/sentinelmc/SentinelMC*.class | grep -q 'net/luckperms'; then
+            echo "SentinelMC.class references LuckPerms classes; move that code into LuckPermsHook" >&2
+            exit 1
+          fi
+          echo "OK: no LuckPerms references outside LuckPermsHook"
       - name: Upload jar
         uses: actions/upload-artifact@v4
         with:
