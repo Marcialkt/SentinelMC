@@ -1,6 +1,7 @@
 name: Release
 
 # Push a tag like v1.1.0 and GitHub builds the jar and publishes a release with it.
+# A tag with a dash, like v1.1.0-beta.1, becomes a pre-release (for testing first).
 on:
   push:
     tags: ["v*"]
@@ -25,3 +26,5 @@ jobs:
         with:
           files: build/libs/*.jar
           body_path: CHANGELOG.md
+          # Tags with a dash (v1.2.0-beta.1) are marked as pre-releases
+          prerelease: ${{ contains(github.ref_name, '-') }}
