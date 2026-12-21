@@ -7,6 +7,7 @@ import org.bukkit.*;
 import org.bukkit.block.Container;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.AbstractArrow;
@@ -41,7 +42,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 /**
- * SentinelMC — GUI moderation suite for Paper 1.20.6-1.21.x.
+ * SentinelMC — GUI moderation suite for Paper 1.20.6-1.21.x and 26.x.
  * Author: MarcialKT · modrinth.com/plugin/sentinelmoderation
  *
  *  One command (/sentinel), entirely GUI-driven.
@@ -294,11 +295,16 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     //  COMMAND ENTRY POINT — /sentinel (and aliases /sen /mod /staff)
     // ══════════════════════════════════════════════════════════════════════════
 
+    /** The server console may always reload; players need sentinel.owner (default: false, even for ops). */
+    private static boolean canReload(CommandSender sender) {
+        return sender instanceof ConsoleCommandSender || sender.hasPermission("sentinel.owner");
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         // /sentinel reload — works from console too
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
-            if (!sender.hasPermission("sentinel.owner")) {
+            if (!canReload(sender)) {
                 sender.sendMessage(prefix + "§cYou need sentinel.owner to reload.");
                 return true;
             }
@@ -340,7 +346,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         if (args.length != 1) return Collections.emptyList();
         String start = args[0].toLowerCase(Locale.ROOT);
         List<String> out = new ArrayList<>();
-        if (sender.hasPermission("sentinel.owner") && "reload".startsWith(start)) out.add("reload");
+        if (canReload(sender) && "reload".startsWith(start)) out.add("reload");
         if (sender.hasPermission("sentinel.use")) {
             for (Player online : Bukkit.getOnlinePlayers()) {
                 if (online.getName().toLowerCase(Locale.ROOT).startsWith(start)) out.add(online.getName());
@@ -1548,7 +1554,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 "  ╚══════╝╚══════╝╚═╝  ╚═══╝   ╚═╝   ╚═╝╚═╝  ╚═══╝╚══════╝╚══════╝",
                 "",
                 "  SentinelMC v" + version + " — by MarcialKT",
-                "  Paper 1.20.6-1.21 | LuckPerms: " + (lpEnabled ? "Active" : "Not found (demotion disabled)"),
+                "  Paper 1.20.6-1.21.x / 26.x | LuckPerms: " + (lpEnabled ? "Active" : "Not found (demotion disabled)"),
                 ""
         };
         for (String l : lines) log(Level.INFO, l);

@@ -4,7 +4,7 @@ main: dev.marcialkt.sentinelmc.SentinelMC
 api-version: '1.20'
 authors: [ MarcialKT ]
 description: >
-  SentinelMC — A fully GUI-driven moderation suite for Paper 1.20.6-1.21.x.
+  SentinelMC — A fully GUI-driven moderation suite for Paper 1.20.6-1.21.x and 26.x.
   Vanish, freeze, shadow jail, bans, staff warns, rank demotion (LuckPerms),
   alt detection, social spy, ghost mode, god mode, audit log & more.
   One command: /sentinel.

@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'dev.marcialkt'
-version = '1.1.0'
+version = '1.2.0-beta.1'
 
 repositories {
     mavenCentral()
@@ -16,7 +16,7 @@ repositories {
 
 dependencies {
     // Compiled against the OLDEST supported API (1.20.6) so the jar never
-    // calls methods that only exist in newer versions. Runs on 1.20.6 - 1.21.x.
+    // calls methods that only exist in newer versions. Runs on 1.20.6 - 1.21.x and 26.x.
     // CI also compiles against Paper 26.x with -PpaperApi=26.x.build.+ -PjavaVersion=25
     // to catch API that was removed in the new Minecraft versions.
     compileOnly "io.papermc.paper:paper-api:${findProperty('paperApi') ?: '1.20.6-R0.1-SNAPSHOT'}"
@@ -39,6 +39,7 @@ java {
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:deprecation,removal']
     options.release.set(javaVersion)
 }
 

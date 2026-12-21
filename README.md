@@ -2,7 +2,7 @@
 ### The cleanest all-in-one moderation suite for Paper servers.
 
 [![Modrinth](https://img.shields.io/badge/Modrinth-SentinelMC-00AF5C?style=flat-square&logo=modrinth)](https://modrinth.com/plugin/sentinelmoderation)
-[![Paper](https://img.shields.io/badge/Paper-1.20.6--1.21.x-F7CF0D?style=flat-square)](https://papermc.io)
+[![Paper](https://img.shields.io/badge/Paper-1.20.6--1.21.x%20%7C%2026.x-F7CF0D?style=flat-square)](https://papermc.io)
 [![Java](https://img.shields.io/badge/Java-21+-blue?style=flat-square)](https://adoptium.net)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square)](LICENSE)
 [![Build](https://github.com/Marcialkt/SentinelMC/actions/workflows/build.yml/badge.svg)](https://github.com/Marcialkt/SentinelMC/actions/workflows/build.yml)
@@ -164,7 +164,7 @@ messages:
 
 | | |
 |--|--|
-| **Server software** | Paper 1.20.6 – 1.21.x only |
+| **Server software** | Paper 1.20.6 – 1.21.x and 26.1 – 26.3 (26.x needs Java 25 on the server) |
 | **Java** | 21 or higher |
 | **LuckPerms** | 5.x — optional (softdepend) |
 | **Spigot / CraftBukkit** | ❌ Not supported |
