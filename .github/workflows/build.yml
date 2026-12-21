@@ -47,7 +47,13 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "25"
+          # Gradle 8.10 runs on Java 21; Java 25 is only used to compile (toolchain).
+          java-version: |
+            25
+            21
       - uses: gradle/actions/setup-gradle@v4
       - name: Compile against Paper ${{ matrix.paper }}
-        run: ./gradlew compileJava --no-daemon -PpaperApi=${{ matrix.paper }} -PjavaVersion=25
+        run: >
+          ./gradlew compileJava --no-daemon
+          -PpaperApi=${{ matrix.paper }} -PjavaVersion=25
+          -Porg.gradle.java.installations.fromEnv=JAVA_HOME_25_X64
