@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0-beta.1
+
+### New
+- **Minecraft 26.x support.** Tested on Paper 26.3 (build 277) with Java 25. The same jar still runs on Paper 1.20.6 – 1.21.x. Servers on 26.x need Java 25; the plugin itself stays Java 21 bytecode.
+- CI also compiles the code against the Paper 26.1, 26.2 and 26.3 APIs, so a removed API breaks the build before a release. Deprecation and removal warnings are now shown when compiling.
+
+### Fixed
+- `/sentinel reload` from the server console was refused with "You need sentinel.owner to reload." The console can now always reload.
+
 ## 1.1.0
 
 First stable release of 1.1.
