@@ -92,7 +92,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private final Map<UUID, GameMode> prevGM       = new ConcurrentHashMap<>();
     private final Map<UUID, Location> prevLoc      = new ConcurrentHashMap<>();
     private final Map<UUID, ModerationStore.Mute> mutes = new ConcurrentHashMap<>();
-    /** Players only sentinel.owner or the console can punish. Refreshed on join, so it also works offline. */
+    /** Players only sentinel.owner or the console can punish. Refreshed on join and quit, so it also works offline. */
     private final Set<UUID> exempt     = ConcurrentHashMap.newKeySet();
     private final Set<UUID> silentQuit = ConcurrentHashMap.newKeySet();
 
@@ -1457,6 +1457,12 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         return true;
     }
 
+    /** Saves whether the player is protected, because permissions can't be read while they are offline. */
+    private void rememberExempt(Player p) {
+        boolean now = isExempt(p);
+        if (now ? exempt.add(p.getUniqueId()) : exempt.remove(p.getUniqueId())) saveFlag("exempt", p.getUniqueId(), now);
+    }
+
     private boolean isExempt(Player p) { return p.hasPermission("sentinel.exempt") || p.hasPermission("sentinel.owner"); }
 
     private void doFreeze(Player t, Player admin) {
@@ -1912,8 +1918,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         }
 
         if (!p.hasPermission("sentinel.use")) removeStaffModes(p);
-        boolean nowExempt = isExempt(p);
-        if (nowExempt ? exempt.add(p.getUniqueId()) : exempt.remove(p.getUniqueId())) saveFlag("exempt", p.getUniqueId(), nowExempt);
+        rememberExempt(p);
 
         // Re-apply vanish
         if (vanished.contains(p.getUniqueId())) {
@@ -1961,6 +1966,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         UUID uid = p.getUniqueId();
         // Staff who leave while spectating would otherwise come back stuck in spectator mode
         if (prevGM.containsKey(uid)) stopSpectating(p);
+        rememberExempt(p); // their rank may have changed while they were playing
         pendingInput.remove(uid); viewPage.remove(uid); viewReports.remove(uid); frozenAt.remove(uid);
         if (silentQuit.remove(uid) || vanished.contains(uid)) e.quitMessage(null);
         if (isLocked(p)) staffAnnounce(prefix + "§c§l" + p.getName() + " §cdisconnected while frozen.");
