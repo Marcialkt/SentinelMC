@@ -1,5 +1,7 @@
 package dev.marcialkt.sentinelmc;
 
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
@@ -20,13 +22,19 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.*;
+import org.bukkit.event.vehicle.VehicleEnterEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
@@ -34,11 +42,16 @@ import org.bukkit.scheduler.BukkitTask;
 
 import io.papermc.paper.event.player.AsyncChatEvent;
 
+import static dev.marcialkt.sentinelmc.Items.*;
+
 import java.sql.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.Date;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 /**
@@ -62,6 +75,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     // ── DATABASE ──────────────────────────────────────────────────────────────
     private Connection db;
+    private ModerationStore store;
+    /** One thread, so writes happen in order and can be finished before the server stops. */
+    private ExecutorService dbThread;
 
     // ── RUNTIME STATE (all thread-safe) ───────────────────────────────────────
     private final Set<UUID> frozen     = ConcurrentHashMap.newKeySet();
@@ -74,18 +90,33 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     private final Map<UUID, Location> frozenAt    = new ConcurrentHashMap<>();
     private final Map<UUID, GameMode> prevGM       = new ConcurrentHashMap<>();
-    // pendingInput: adminUUID → { "type", "target" }
-    // types: "ban" | "staffwarn" | "note"  ("ban" also stores the length in ms as a 3rd value)
-    private final Map<UUID, String[]> pendingInput = new ConcurrentHashMap<>();
+    private final Map<UUID, Location> prevLoc      = new ConcurrentHashMap<>();
+    private final Map<UUID, ModerationStore.Mute> mutes = new ConcurrentHashMap<>();
+    /** Players only sentinel.owner or the console can punish. Refreshed on join, so it also works offline. */
+    private final Set<UUID> exempt     = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> silentQuit = ConcurrentHashMap.newKeySet();
 
-    private boolean chatLocked  = false;
-    private boolean maintenance = false;
+    /** A reason the staff member still has to type in chat. type: ban, mute, warn, staffwarn or note. */
+    private record Pending(String type, String target, long durationMs, long askedAt) {}
+    private static final long PENDING_TIMEOUT_MS = 60_000;
+    private final Map<UUID, Pending> pendingInput = new ConcurrentHashMap<>();
+
+    // What each staff member is looking at (page number, and the reports on that page)
+    private final Map<UUID, Integer> viewPage = new HashMap<>();
+    private final Map<UUID, List<ModerationStore.Report>> viewReports = new HashMap<>();
+    private final Map<UUID, Long> lastReport = new HashMap<>();
+
+    private volatile boolean chatLocked  = false;
+    private volatile boolean maintenance = false;
 
     private BukkitTask visualTask;
 
     private static final String[] PRIVATE_MSG_COMMANDS = {
-            "/msg", "/tell", "/w", "/whisper", "/m", "/message", "/r", "/reply", "/pm", "/dm"
+            "msg", "tell", "w", "whisper", "m", "message", "r", "reply", "pm", "dm"
     };
+
+    private static final List<String> SUBCOMMANDS = List.of("ban", "unban", "mute", "unmute", "kick", "warn", "history");
+    private static final int PREV_SLOT = 0, NEXT_SLOT = 8;
 
     // ── CONFIG CACHE ──────────────────────────────────────────────────────────
     private List<String> rankHierarchy;
@@ -94,6 +125,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private boolean broadcastBans, broadcastKicks, broadcastWarns;
     private String  banMessage, maintenanceMessage, kickMessage;
     private boolean staffSeeStaff;
+    private Set<String> muteBlocked, freezeAllowed;
 
     // ── GUI TITLE CONSTANTS ───────────────────────────────────────────────────
     // §0 prefix guarantees no other plugin accidentally matches these titles.
@@ -107,13 +139,17 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     private static final String T_RANKPICK  = "§0Sentinel · Demote: ";
     private static final String T_AUDIT     = "§0Sentinel · Audit Log";
     private static final String T_BANTIME   = "§0Sentinel · Ban Length: ";
+    private static final String T_MUTETIME  = "§0Sentinel · Mute Length: ";
+    private static final String T_HISTORY   = "§0Sentinel · History: ";
+    private static final String T_REPORTS   = "§0Sentinel · Reports";
+    private static final String T_INSPECT   = "§0Sentinel · Inspect";
     private static final String T_BANCONF   = "§0Sentinel · Confirm Ban: ";
 
-    /** Ban length buttons: inventory slot → duration text (see Durations) and label. */
-    private static final int[]    BAN_SLOTS  = {10, 11, 12, 13, 14};
-    private static final String[] BAN_TOKENS = {"10m", "1h", "1d", "7d", "30d"};
-    private static final String[] BAN_LABELS = {"10 minutes", "1 hour", "1 day", "7 days", "30 days"};
-    private static final int      BAN_PERM_SLOT = 16;
+    /** Ban and mute length buttons: inventory slot → duration text (see Durations) and label. */
+    private static final int[]    TIME_SLOTS  = {10, 11, 12, 13, 14};
+    private static final String[] TIME_TOKENS = {"10m", "1h", "1d", "7d", "30d"};
+    private static final String[] TIME_LABELS = {"10 minutes", "1 hour", "1 day", "7 days", "30 days"};
+    private static final int      PERM_SLOT = 16;
 
     // ══════════════════════════════════════════════════════════════════════════
     //  LIFECYCLE
@@ -145,7 +181,13 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             return;
         }
 
+        // Players already online (plugin enabled late): treat them as if they had just joined
+        for (Player p : Bukkit.getOnlinePlayers()) if (frozen.contains(p.getUniqueId()) || shadowJail.contains(p.getUniqueId()))
+            frozenAt.put(p.getUniqueId(), p.getLocation());
+
         getServer().getPluginManager().registerEvents(this, this);
+        Objects.requireNonNull(getCommand("report")).setExecutor(this);
+        Objects.requireNonNull(getCommand("report")).setTabCompleter(this);
         Objects.requireNonNull(getCommand("sentinel")).setExecutor(this);
         Objects.requireNonNull(getCommand("sentinel")).setTabCompleter(this);
 
@@ -163,8 +205,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             if (p != null) Bukkit.getOnlinePlayers().forEach(a -> a.showPlayer(this, p));
         }
         // Give spectating staff their previous gamemode back
-        prevGM.forEach((u, gm) -> { Player p = Bukkit.getPlayer(u); if (p != null) p.setGameMode(gm); });
-        prevGM.clear();
+        for (UUID u : List.copyOf(prevGM.keySet())) { Player p = Bukkit.getPlayer(u); if (p != null) stopSpectating(p); }
         // Remove jail effects
         for (UUID u : shadowJail) {
             Player p = Bukkit.getPlayer(u);
@@ -181,6 +222,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         FileConfiguration cfg = getConfig();
         rankHierarchy      = cfg.getStringList("rank-hierarchy");
         prefix             = color(cfg.getString("prefix", "&8[&bSentinel&8] &r"));
+        muteBlocked        = commandSet(cfg.getStringList("mute.blocked-commands"));
+        freezeAllowed      = commandSet(cfg.getStringList("freeze.allowed-commands"));
         maxWarns           = cfg.getInt("staff-warns.max-warns", 3);
         broadcastBans      = cfg.getBoolean("broadcast.bans", true);
         broadcastKicks     = cfg.getBoolean("broadcast.kicks", true);
@@ -262,6 +305,18 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 s.execute("CREATE INDEX IF NOT EXISTS idx_name ON players(name)");
                 s.execute("CREATE INDEX IF NOT EXISTS idx_sw   ON staff_warns(uuid)");
             }
+            store = new ModerationStore(db);
+            store.createTables();
+            mutes.putAll(store.loadMutes(System.currentTimeMillis()));
+            loadUuids("frozen", frozen);
+            loadUuids("jailed", shadowJail);
+            loadUuids("vanished", vanished);
+            loadUuids("exempt", exempt);
+            Set<String> server = store.loadFlags("server");
+            maintenance = server.contains("maintenance");
+            chatLocked  = server.contains("chat-lock");
+            if (maintenance) log(Level.WARNING, "Maintenance mode is still ON from before the restart.");
+            dbThread = Executors.newSingleThreadExecutor(r -> new Thread(r, "SentinelMC-Database"));
             log(Level.INFO, "SQLite (WAL) database initialized.");
             return true;
         } catch (SQLException e) {
@@ -271,20 +326,47 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         }
     }
 
+    private void loadUuids(String kind, Set<UUID> into) throws SQLException {
+        for (String id : store.loadFlags(kind)) into.add(UUID.fromString(id));
+    }
+
     private void closeDatabase() {
+        if (dbThread != null) {
+            // Finish the writes that are still waiting (a ban right before /stop must not be lost)
+            dbThread.shutdown();
+            try {
+                if (!dbThread.awaitTermination(5, TimeUnit.SECONDS)) log(Level.WARNING, "Some database writes did not finish in time.");
+            } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        }
         try { if (db != null && !db.isClosed()) db.close(); }
         catch (SQLException e) { e.printStackTrace(); }
     }
 
     // Thread helpers
-    private void async(Runnable r) { Bukkit.getScheduler().runTaskAsynchronously(this, r); }
-    private void sync(Runnable r)  { Bukkit.getScheduler().runTask(this, r); }
+    private void async(Runnable r) {
+        dbThread.execute(() -> {
+            try { r.run(); }
+            catch (RuntimeException ex) { getLogger().log(Level.SEVERE, "Database task failed", ex); }
+        });
+    }
+    private void sync(Runnable r)  { if (isEnabled()) Bukkit.getScheduler().runTask(this, r); }
+
+    private interface SqlTask { void run() throws SQLException; }
+    /** Runs a database write in the background and logs it if it fails. */
+    private void write(SqlTask task) {
+        async(() -> {
+            try { task.run(); }
+            catch (SQLException ex) { getLogger().log(Level.SEVERE, "Database write failed", ex); }
+        });
+    }
+    private void saveFlag(String kind, UUID player, boolean on) { write(() -> store.saveFlag(kind, player.toString(), on)); }
     private String now()           { return new SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date()); }
 
     /** Returns the UUID string for a player name from the DB, or null if not found. ASYNC ONLY. */
     private String uuidOf(String name) throws SQLException {
         try (PreparedStatement ps = db.prepareStatement(
-                "SELECT uuid FROM players WHERE name=? COLLATE NOCASE")) {
+                // Two accounts can have used the same name: the most recent one is the current owner
+                "SELECT uuid FROM players WHERE name=? COLLATE NOCASE ORDER BY last_seen DESC, rowid DESC LIMIT 1")) {
             ps.setString(1, name);
             ResultSet rs = ps.executeQuery();
             return rs.next() ? rs.getString("uuid") : null;
@@ -302,6 +384,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("report")) { doReport(sender, args); return true; }
+
         // /sentinel reload — works from console too
         if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
             if (!canReload(sender)) {
@@ -313,15 +397,21 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             sender.sendMessage(prefix + "§aConfiguration reloaded.");
             return true;
         }
+        if (args.length >= 1 && (args.length >= 2 || !(sender instanceof Player))
+                && SUBCOMMANDS.contains(args[0].toLowerCase(Locale.ROOT))) {
+            if (!sender.hasPermission("sentinel.use")) { noPerms(sender); return true; }
+            runSubcommand(sender, args);
+            return true;
+        }
         if (!(sender instanceof Player p)) {
-            sender.sendMessage("§cSentinel: Only 'sentinel reload' works from console. The rest is GUI-only.");
+            sender.sendMessage("§cThe menu only works in game. From console: sentinel <" + String.join("|", SUBCOMMANDS) + "|reload>");
             return true;
         }
         if (!p.hasPermission("sentinel.use")) { noPerms(p); return true; }
 
         // /sentinel <player> — jump straight to that player's dossier
         if (args.length == 1 && !prevGM.containsKey(p.getUniqueId())) {
-            if (!args[0].matches("[A-Za-z0-9_]{1,16}")) {
+            if (!args[0].matches("[A-Za-z0-9_.*+-]{1,20}")) {
                 p.sendMessage(prefix + "§cThat is not a valid player name.");
                 return true;
             }
@@ -331,7 +421,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
         // If spectating, /sentinel exits spectator and restores previous gamemode
         if (prevGM.containsKey(p.getUniqueId())) {
-            p.setGameMode(prevGM.remove(p.getUniqueId()));
+            stopSpectating(p);
             p.sendMessage(prefix + "§7Exited spectator mode.");
             return true;
         }
@@ -343,16 +433,111 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        // null = Bukkit's own list of players, which leaves out vanished staff
+        if (cmd.getName().equalsIgnoreCase("report")) return args.length == 1 ? null : List.of();
+        if (args.length == 2 && SUBCOMMANDS.contains(args[0].toLowerCase(Locale.ROOT)) && sender.hasPermission("sentinel.use")) return null;
+        if (args.length == 3 && (args[0].equalsIgnoreCase("ban") || args[0].equalsIgnoreCase("mute"))) {
+            List<String> lengths = new ArrayList<>(List.of(TIME_TOKENS));
+            lengths.add("perm");
+            lengths.removeIf(t -> !t.startsWith(args[2].toLowerCase(Locale.ROOT)));
+            return lengths;
+        }
         if (args.length != 1) return Collections.emptyList();
         String start = args[0].toLowerCase(Locale.ROOT);
         List<String> out = new ArrayList<>();
         if (canReload(sender) && "reload".startsWith(start)) out.add("reload");
         if (sender.hasPermission("sentinel.use")) {
+            for (String sub : SUBCOMMANDS) if (sub.startsWith(start)) out.add(sub);
             for (Player online : Bukkit.getOnlinePlayers()) {
                 if (online.getName().toLowerCase(Locale.ROOT).startsWith(start)) out.add(online.getName());
             }
         }
         return out;
+    }
+
+    /** /sentinel ban|mute|unban|unmute|kick|warn|history — for the console and for staff who prefer typing. */
+    private void runSubcommand(CommandSender by, String[] args) {
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        boolean timed = sub.equals("ban") || sub.equals("mute");
+        if (args.length < (timed ? 3 : 2)) {
+            by.sendMessage(prefix + "§7Usage: §f/sentinel " + sub + " <player>" + (timed ? " <10m|2h|7d|2w|perm> [reason]"
+                    : sub.equals("kick") ? " [reason]" : sub.equals("warn") ? " <reason>" : ""));
+            return;
+        }
+        String target = args[1];
+        String reason = String.join(" ", Arrays.asList(args).subList(timed ? 3 : 2, args.length));
+        switch (sub) {
+            case "ban", "mute" -> {
+                boolean perm = args[2].equalsIgnoreCase("perm") || args[2].equalsIgnoreCase("permanent");
+                long ms = Durations.parse(args[2]);
+                if (!perm && ms <= 0) {
+                    by.sendMessage(prefix + "§c\"" + args[2] + "\" is not a length. Use for example §f10m§c, §f2h§c, §f7d §cor §fperm§c.");
+                    return;
+                }
+                if (sub.equals("ban")) doBan(target, reason, perm ? 0 : ms, by);
+                else doMute(target, reason, perm ? 0 : ms, by);
+            }
+            case "unban"  -> doUnban(target, by);
+            case "unmute" -> doUnmute(target, by);
+            case "kick"   -> {
+                Player t = Bukkit.getPlayerExact(target);
+                if (t == null) by.sendMessage(prefix + "§c" + target + " is not online.");
+                else doKick(t, reason, by);
+            }
+            case "warn"   -> {
+                if (reason.isBlank()) by.sendMessage(prefix + "§cWrite a reason for the warn.");
+                else doWarn(target, reason, by);
+            }
+            case "history" -> {
+                if (by instanceof Player p) { openHistory(p, target, 0); return; }
+                async(() -> {
+                    try {
+                        String uuid = uuidOf(target);
+                        if (uuid == null) { by.sendMessage(prefix + "§cPlayer not found."); return; }
+                        List<ModerationStore.Entry> list = store.history(uuid, 20, 0);
+                        by.sendMessage(prefix + "§7History of §f" + target + "§7: " + (list.isEmpty() ? "§aclean" : ""));
+                        for (ModerationStore.Entry h : list)
+                            by.sendMessage("§8" + formatTime(h.time()) + " §c" + h.type() + " §7by §f" + h.by() + "§7: §f" + h.reason());
+                    } catch (SQLException e) { e.printStackTrace(); }
+                });
+            }
+        }
+    }
+
+    /** /report <player> <reason> — for everybody. */
+    private void doReport(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player p)) { sender.sendMessage("§cOnly players can use /report."); return; }
+        if (!getConfig().getBoolean("reports.enabled", true)) { p.sendMessage(prefix + "§cReports are turned off on this server."); return; }
+        if (args.length < 2) { p.sendMessage(prefix + "§7Usage: §f/report <player> <reason>"); return; }
+        if (args[0].equalsIgnoreCase(p.getName())) { p.sendMessage(prefix + "§cYou can't report yourself."); return; }
+        long now = System.currentTimeMillis();
+        long wait = lastReport.getOrDefault(p.getUniqueId(), 0L) + getConfig().getLong("reports.cooldown-seconds", 60) * 1000 - now;
+        if (wait > 0) { p.sendMessage(prefix + "§cWait §f" + Durations.format(wait) + " §cbefore reporting again."); return; }
+        lastReport.put(p.getUniqueId(), now);
+
+        String target = args[0];
+        String full = String.join(" ", Arrays.asList(args).subList(1, args.length));
+        String reason = full.length() > 200 ? full.substring(0, 200) : full;
+        write(() -> {
+            String uuid = uuidOf(target);
+            if (uuid == null) {
+                sync(() -> { lastReport.remove(p.getUniqueId()); p.sendMessage(prefix + "§cThat player has never joined this server."); });
+                return;
+            }
+            store.addReport(uuid, p.getName(), reason, now);
+            sync(() -> {
+                p.sendMessage(prefix + "§aReport sent. Thank you, staff will look at it.");
+                Component msg = LegacyComponentSerializer.legacySection().deserialize(
+                        prefix + "§e§lREPORT §8» §f" + p.getName() + " §7reported §c" + target + "§7: §f").append(Component.text(reason))
+                        .clickEvent(ClickEvent.runCommand("/sentinel " + target))
+                        .hoverEvent(Component.text("Click to open " + target + "'s profile"));
+                for (Player staff : Bukkit.getOnlinePlayers()) if (staff.hasPermission("sentinel.use")) {
+                    staff.sendMessage(msg);
+                    sfx(staff, Sound.BLOCK_NOTE_BLOCK_PLING);
+                }
+                getLogger().info("[REPORT] " + p.getName() + " reported " + target + ": " + reason);
+            });
+        });
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -362,6 +547,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     private void startVisualEngine() {
         visualTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
+            for (Player p : Bukkit.getOnlinePlayers()) if (!p.hasPermission("sentinel.use")) removeStaffModes(p);
             for (UUID u : vanished) {
                 Player p = Bukkit.getPlayer(u);
                 if (p != null) actionBar(p, "§b§lGHOST §8| §7Invisible to players §8| §b/sentinel §7to open hub");
@@ -398,8 +584,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         inv.setItem(10, item(Material.COMPASS,       "§6§l⬡ INTELLIGENCE", "§7Browse player profiles,", "§7IP lookup & alt detection.", "§8▸ Click to open"));
         inv.setItem(12, item(Material.NETHERITE_AXE, "§c§l⬡ MODERATION",   "§7Kick, ban, punish", "§7online and offline players.", "§8▸ Click to open"));
         inv.setItem(14, item(Material.COMMAND_BLOCK,  "§b§l⬡ SERVER OPS",   "§7Maintenance, chat lock,", "§7world cleanup & entity purge.", "§8▸ Click to open"));
-        inv.setItem(16, item(Material.BOOK,            "§e§l⬡ AUDIT LOG",    "§7Recent bans and staff warns.", "§8▸ Click to view"));
+        inv.setItem(16, item(Material.BOOK,            "§e§l⬡ AUDIT LOG",    "§7Every ban, mute, kick and warn.", "§8▸ Click to view"));
 
+        inv.setItem(20, item(Material.BELL, "§e§l⬡ REPORTS", "§7Players reported with /report.", "§8▸ Click to view"));
         if (p.hasPermission("sentinel.owner")) {
             inv.setItem(22, item(Material.ORANGE_BANNER, "§6§l★ STAFF WARNS",
                     "§7Issue official warnings to staff.", "§7At " + maxWarns + " warns, demotion is available.",
@@ -410,7 +597,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
         UUID uid = p.getUniqueId();
         inv.setItem(28, tog(Material.ENDER_EYE,        "§d§lVANISH",      vanished.contains(uid),   "§7Invisible to non-staff players."));
-        inv.setItem(29, tog(Material.GHAST_SPAWN_EGG,  "§f§lGHOST MODE",  ghostMode.contains(uid),  "§7Open containers without animation."));
+        inv.setItem(29, tog(Material.GHAST_SPAWN_EGG,  "§f§lGHOST MODE",  ghostMode.contains(uid),  "§7Look inside containers silently.", "§7View only: no sound, no animation."));
         inv.setItem(30, tog(Material.BEACON,            "§a§lSOCIAL SPY",  socialSpy.contains(uid),  "§7Monitor private /msg messages."));
         inv.setItem(31, tog(Material.WRITABLE_BOOK,     "§9§lSTAFF CHAT",  staffChat.contains(uid),  "§7Staff-only private chat channel."));
         inv.setItem(32, tog(Material.GOLDEN_APPLE,      "§6§lGOD MODE",    godMode.contains(uid),    "§7Personal invincibility toggle."));
@@ -449,9 +636,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     //  GUI — PLAYER LIST (async DB load)
     // ══════════════════════════════════════════════════════════════════════════
 
-    private void openPlayerList(Player admin, String mode) {
+    private void openPlayerList(Player admin, String mode, int page) {
         admin.sendMessage(prefix + "§7Loading player list...");
-        int limit = getConfig().getInt("player-list.max-display", 45);
+        int limit = Math.max(1, Math.min(45, getConfig().getInt("player-list.max-display", 45)));
         String sort = getConfig().getString("player-list.sort-by", "last_seen");
         // Names read best A→Z; "last seen" reads best newest first.
         String orderBy = sort.equals("name") ? "name ASC" : "last_seen DESC";
@@ -459,8 +646,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         async(() -> {
             List<String[]> rows = new ArrayList<>();
             try (PreparedStatement ps = db.prepareStatement(
-                    "SELECT name, last_seen FROM players ORDER BY " + orderBy + " LIMIT ?")) {
-                ps.setInt(1, Math.min(limit, 45));
+                    "SELECT name, last_seen FROM players ORDER BY " + orderBy + " LIMIT ? OFFSET ?")) {
+                ps.setInt(1, limit + 1); ps.setInt(2, page * limit);
                 ResultSet rs = ps.executeQuery();
                 while (rs.next()) rows.add(new String[]{rs.getString("name"), rs.getString("last_seen")});
             } catch (SQLException e) { e.printStackTrace(); }
@@ -472,9 +659,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
                 int slot = 9;
                 for (String[] row : rows) {
-                    if (slot >= 54) break;
+                    if (slot >= 9 + limit) break;
                     String name = row[0];
-                    boolean on = Bukkit.getPlayer(name) != null;
+                    boolean on = Bukkit.getPlayerExact(name) != null;
                     inv.setItem(slot++, skull(name,
                             (on ? "§a" : "§7") + "§l" + name,
                             "§7Status: " + (on ? "§aONLINE" : "§cOFFLINE"),
@@ -483,9 +670,16 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 }
                 if (rows.isEmpty()) inv.setItem(22, item(Material.BARRIER, "§cNo players registered yet."));
                 inv.setItem(4, back());
+                pageButtons(admin, inv, page, rows.size() > limit);
                 admin.openInventory(inv);
             });
         });
+    }
+
+    private void pageButtons(Player viewer, Inventory inv, int page, boolean hasNext) {
+        viewPage.put(viewer.getUniqueId(), page);
+        if (page > 0) inv.setItem(PREV_SLOT, item(Material.SPECTRAL_ARROW, "§f« Previous page", "§7Page " + page));
+        if (hasNext)  inv.setItem(NEXT_SLOT, item(Material.SPECTRAL_ARROW, "§fNext page »", "§7Page " + (page + 2)));
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -497,12 +691,12 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         async(() -> {
             String ip = "Unknown", join = "—", lastSeen = "—", note = "No notes on record.";
             List<String> alts = new ArrayList<>();
-            int warnCount = 0;
-            boolean banned = false;
+            int warnCount = 0, playerWarns = 0, records = 0;
+            boolean banned = false, muted = false;
 
             try {
                 try (PreparedStatement ps = db.prepareStatement(
-                        "SELECT ip, first_join, last_seen FROM players WHERE name=? COLLATE NOCASE")) {
+                        "SELECT ip, first_join, last_seen FROM players WHERE name=? COLLATE NOCASE ORDER BY last_seen DESC, rowid DESC LIMIT 1")) {
                     ps.setString(1, target);
                     ResultSet rs = ps.executeQuery();
                     if (rs.next()) {
@@ -510,7 +704,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                         join = rs.getString("first_join");
                         lastSeen = rs.getString("last_seen");
                         try (PreparedStatement pa = db.prepareStatement(
-                                "SELECT name FROM players WHERE ip=? AND name!=? COLLATE NOCASE")) {
+                                "SELECT name FROM players WHERE ip=? AND ip!='unknown' AND name!=? COLLATE NOCASE")) {
                             pa.setString(1, ip); pa.setString(2, target);
                             ResultSet ra = pa.executeQuery();
                             while (ra.next()) alts.add(ra.getString("name"));
@@ -518,33 +712,38 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                     }
                 }
                 String uuid = uuidOf(target);
-                if (uuid != null) {
-                    try (PreparedStatement pw = db.prepareStatement("SELECT COUNT(*) FROM staff_warns WHERE uuid=?")) {
-                        pw.setString(1, uuid); ResultSet rw = pw.executeQuery();
-                        if (rw.next()) warnCount = rw.getInt(1);
+                if (uuid == null) {
+                    sync(() -> admin.sendMessage(prefix + "§c" + target + " has never joined this server."));
+                    return;
+                }
+                muted = activeMute(UUID.fromString(uuid)) != null;
+                playerWarns = store.countHistory(uuid, "WARN");
+                records = store.countHistory(uuid, null);
+                try (PreparedStatement pw = db.prepareStatement("SELECT COUNT(*) FROM staff_warns WHERE uuid=?")) {
+                    pw.setString(1, uuid); ResultSet rw = pw.executeQuery();
+                    if (rw.next()) warnCount = rw.getInt(1);
+                }
+                try (PreparedStatement pb = db.prepareStatement("SELECT expires FROM bans WHERE uuid=?")) {
+                    pb.setString(1, uuid);
+                    ResultSet rb = pb.executeQuery();
+                    if (rb.next()) {
+                        long exp = rb.getLong("expires");
+                        boolean permanent = rb.wasNull();
+                        banned = permanent || exp > System.currentTimeMillis();
                     }
-                    try (PreparedStatement pb = db.prepareStatement("SELECT expires FROM bans WHERE uuid=?")) {
-                        pb.setString(1, uuid);
-                        ResultSet rb = pb.executeQuery();
-                        if (rb.next()) {
-                            long exp = rb.getLong("expires");
-                            boolean permanent = rb.wasNull();
-                            banned = permanent || exp > System.currentTimeMillis();
-                        }
-                    }
-                    try (PreparedStatement pn = db.prepareStatement("SELECT content FROM notes WHERE uuid=?")) {
-                        pn.setString(1, uuid); ResultSet rn = pn.executeQuery();
-                        if (rn.next()) note = rn.getString("content");
-                    }
+                }
+                try (PreparedStatement pn = db.prepareStatement("SELECT content FROM notes WHERE uuid=?")) {
+                    pn.setString(1, uuid); ResultSet rn = pn.executeQuery();
+                    if (rn.next()) note = rn.getString("content");
                 }
             } catch (SQLException e) { e.printStackTrace(); }
 
             final String fIp = ip, fJoin = join, fLast = lastSeen, fNote = note;
             final List<String> fAlts = new ArrayList<>(alts);
-            final int fW = warnCount; final boolean fB = banned;
+            final int fW = warnCount, fPW = playerWarns, fR = records; final boolean fB = banned, fM = muted;
 
             sync(() -> {
-                Player t = Bukkit.getPlayer(target);
+                Player t = Bukkit.getPlayerExact(target);
                 Inventory inv = Bukkit.createInventory(null, 54, T_INTEL + target);
                 fill(inv, glass(Material.GRAY_STAINED_GLASS_PANE));
                 stripe(inv, Material.BLACK_STAINED_GLASS_PANE, 0, 8);
@@ -553,6 +752,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                         (fB ? "§4§l☠ " : "§6§l") + target,
                         "§7Status: " + (t != null ? "§aONLINE" : "§cOFFLINE"),
                         "§7Banned: " + (fB ? "§cYES" : "§aNo"),
+                        "§7Muted: " + (fM ? "§cYES" : "§aNo"),
+                        "§7Warns: §e" + fPW,
                         "§7Staff Warns: §e" + fW + " §7/ §c" + maxWarns));
 
                 List<String> netLore = new ArrayList<>(Arrays.asList(
@@ -562,6 +763,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 if (fAlts.isEmpty()) netLore.add("§aNo alt accounts detected.");
                 else { netLore.add("§c§lALT ACCOUNTS:"); fAlts.forEach(a -> netLore.add("  §c• " + a)); }
                 inv.setItem(20, itemL(Material.MAP, "§b§l⬡ Network Analysis", netLore));
+
+                inv.setItem(22, item(Material.BOOK, "§6§l⬡ History", "§7Entries on record: §f" + fR,
+                        "§7Bans, mutes, kicks and warns.", "§8▸ Click to view"));
 
                 inv.setItem(24, item(Material.WRITABLE_BOOK, "§e§l⬡ Staff Note",
                         "§f" + fNote, "", "§8▸ Click to set/update"));
@@ -586,7 +790,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     // ══════════════════════════════════════════════════════════════════════════
 
     private void openPunishMenu(Player admin, String target) {
-        Player t = Bukkit.getPlayer(target);
+        Player t = Bukkit.getPlayerExact(target);
         Inventory inv = Bukkit.createInventory(null, 54, T_PUNISH + target);
         fill(inv, glass(Material.RED_STAINED_GLASS_PANE));
         stripe(inv, Material.BLACK_STAINED_GLASS_PANE, 0, 8);
@@ -598,6 +802,10 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         inv.setItem(10, item(Material.RED_BANNER,  "§4§lBAN", "§7Temporary or permanent ban.",
                 "§7You choose the length next.", "§8Works while offline."));
         inv.setItem(11, item(Material.MILK_BUCKET, "§a§lUNBAN",          "§7Remove from blacklist.", "§8Works while offline."));
+        inv.setItem(13, item(Material.NAME_TAG,    "§6§lMUTE",  "§7Block chat and private messages.",
+                "§7You choose the length next.", "§8Works while offline."));
+        inv.setItem(14, item(Material.LIME_DYE,    "§a§lUNMUTE", "§7Let them talk again.", "§8Works while offline."));
+        inv.setItem(16, item(Material.YELLOW_BANNER, "§e§lWARN", "§7Send a warning and save it", "§7in their history.", "§8Works while offline."));
 
         if (t != null) {
             boolean fr = frozen.contains(t.getUniqueId());
@@ -615,7 +823,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             inv.setItem(32, item(Material.GOLDEN_APPLE,            "§6§lHEAL",         "§7Restore to full health."));
         } else {
             inv.setItem(22, item(Material.BARRIER, "§8Online Actions Unavailable",
-                    "§7Target is offline.", "§7Ban and Unban are still available."));
+                    "§7Target is offline.", "§7Ban, mute and warn still work."));
         }
 
         inv.setItem(49, item(Material.ARROW, "§7« Back to Intel"));
@@ -744,28 +952,26 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    //  GUI — AUDIT LOG (async)
-    // ══════════════════════════════════════════════════════════════════════════
-
-    // ══════════════════════════════════════════════════════════════════════════
     //  GUI — BAN LENGTH + PERMANENT BAN CONFIRMATION
     // ══════════════════════════════════════════════════════════════════════════
 
-    private void openBanLength(Player admin, String target) {
+    /** Length menu for "Ban" and "Mute". */
+    private void openLength(Player admin, String target, boolean ban) {
+        String verb = ban ? "Ban" : "Mute";
         if (target.equalsIgnoreCase(admin.getName())) {
-            admin.sendMessage(prefix + "§cYou can't ban yourself.");
+            admin.sendMessage(prefix + "§cYou can't " + verb.toLowerCase(Locale.ROOT) + " yourself.");
             return;
         }
-        Inventory inv = Bukkit.createInventory(null, 27, T_BANTIME + target);
-        fill(inv, glass(Material.RED_STAINED_GLASS_PANE));
+        Inventory inv = Bukkit.createInventory(null, 27, (ban ? T_BANTIME : T_MUTETIME) + target);
+        fill(inv, glass(ban ? Material.RED_STAINED_GLASS_PANE : Material.ORANGE_STAINED_GLASS_PANE));
         stripe(inv, Material.BLACK_STAINED_GLASS_PANE, 0, 8);
-        inv.setItem(4, skull(target, "§4§lBan " + target, "§7Step 1: choose how long.", "§7Step 2: type the reason in chat."));
-        for (int i = 0; i < BAN_SLOTS.length; i++) {
-            inv.setItem(BAN_SLOTS[i], item(Material.CLOCK, "§e§l" + BAN_LABELS[i].toUpperCase(Locale.ROOT),
-                    "§7Ban §f" + target + " §7for §f" + BAN_LABELS[i] + "§7.", "§8▸ Click, then type the reason"));
+        inv.setItem(4, skull(target, "§4§l" + verb + " " + target, "§7Step 1: choose how long.", "§7Step 2: type the reason in chat."));
+        for (int i = 0; i < TIME_SLOTS.length; i++) {
+            inv.setItem(TIME_SLOTS[i], item(Material.CLOCK, "§e§l" + TIME_LABELS[i].toUpperCase(Locale.ROOT),
+                    "§7" + verb + " §f" + target + " §7for §f" + TIME_LABELS[i] + "§7.", "§8▸ Click, then type the reason"));
         }
-        inv.setItem(BAN_PERM_SLOT, item(Material.BARRIER, "§4§lPERMANENT",
-                "§7Ban §f" + target + " §7forever.", "§cYou will be asked to confirm.", "§8▸ Click"));
+        inv.setItem(PERM_SLOT, item(Material.BARRIER, "§4§lPERMANENT", "§7" + verb + " §f" + target + " §7forever.",
+                ban ? "§cYou will be asked to confirm." : "§7Until staff unmute them.", "§8▸ Click"));
         inv.setItem(22, item(Material.ARROW, "§7« Back"));
         admin.openInventory(inv);
     }
@@ -780,46 +986,71 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         sfx(admin, Sound.BLOCK_NOTE_BLOCK_BASS, 1f, 0.6f);
     }
 
-    private void openAuditLog(Player admin) {
-        admin.sendMessage(prefix + "§7Loading audit log...");
+    // ══════════════════════════════════════════════════════════════════════════
+    //  GUI — AUDIT LOG, HISTORY AND REPORTS (async)
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /** Punishment history of one player, or of the whole server when target is null (the audit log). */
+    private void openHistory(Player admin, String target, int page) {
         async(() -> {
-            List<ItemStack> entries = new ArrayList<>();
+            List<ModerationStore.Entry> rows;
             try {
-                try (Statement sb = db.createStatement();
-                     ResultSet rb = sb.executeQuery(
-                        "SELECT b.uuid, p.name, b.reason, b.banned_by, b.timestamp, b.expires " +
-                                "FROM bans b LEFT JOIN players p ON b.uuid=p.uuid ORDER BY b.timestamp DESC LIMIT 20")) {
-                    while (rb.next()) {
-                        long exp = rb.getLong("expires");
-                        String until = rb.wasNull() ? "Permanent" : formatTime(exp);
-                        entries.add(item(Material.RED_BANNER,
-                                "§4BAN: §c" + rb.getString("name"),
-                                "§7Reason: §f" + rb.getString("reason"),
-                                "§7By: §f"     + rb.getString("banned_by"),
-                                "§7Date: §f"   + rb.getString("timestamp"),
-                                "§7Expires: §f" + until));
-                    }
-                }
-                try (Statement sw = db.createStatement();
-                     ResultSet rw = sw.executeQuery(
-                        "SELECT w.uuid, p.name, w.reason, w.warned_by, w.timestamp " +
-                                "FROM staff_warns w LEFT JOIN players p ON w.uuid=p.uuid ORDER BY w.id DESC LIMIT 20")) {
-                    while (rw.next())
-                        entries.add(item(Material.ORANGE_BANNER,
-                                "§6STAFF WARN: §e" + rw.getString("name"),
-                                "§7Reason: §f" + rw.getString("reason"),
-                                "§7By: §f"     + rw.getString("warned_by"),
-                                "§7Date: §f"   + rw.getString("timestamp")));
-                }
-            } catch (SQLException e) { e.printStackTrace(); }
+                String uuid = target == null ? null : uuidOf(target);
+                if (target != null && uuid == null) { sync(() -> admin.sendMessage(prefix + "§cPlayer not found.")); return; }
+                rows = store.history(uuid, 46, page * 45);
+            } catch (SQLException e) { e.printStackTrace(); return; }
 
             sync(() -> {
-                Inventory inv = Bukkit.createInventory(null, 54, T_AUDIT);
-                fill(inv, glass(Material.GRAY_STAINED_GLASS_PANE));
+                Inventory inv = Bukkit.createInventory(null, 54, target == null ? T_AUDIT : T_HISTORY + target);
                 stripe(inv, Material.BLACK_STAINED_GLASS_PANE, 0, 8);
-                entries.forEach(inv::addItem);
-                if (entries.isEmpty()) inv.setItem(22, item(Material.LIME_DYE, "§a✔ Audit log is clean."));
-                inv.setItem(49, back());
+                int slot = 9;
+                for (ModerationStore.Entry h : rows) {
+                    if (slot >= 54) break;
+                    Material icon = switch (h.type()) {
+                        case "BAN"        -> Material.RED_BANNER;
+                        case "MUTE"       -> Material.NAME_TAG;
+                        case "WARN"       -> Material.YELLOW_BANNER;
+                        case "STAFF WARN" -> Material.ORANGE_BANNER;
+                        case "KICK"       -> Material.TNT;
+                        case "FREEZE"     -> Material.PACKED_ICE;
+                        case "JAIL"       -> Material.OBSIDIAN;
+                        default           -> Material.LIME_DYE;
+                    };
+                    List<String> lore = new ArrayList<>();
+                    if (!h.reason().isEmpty()) lore.add("§7Reason: §f" + h.reason());
+                    lore.add("§7By: §f" + h.by());
+                    lore.add("§7Date: §f" + formatTime(h.time()));
+                    if (h.type().equals("BAN") || h.type().equals("MUTE"))
+                        lore.add("§7Expires: §f" + (h.expires() == null ? "Permanent" : formatTime(h.expires())));
+                    inv.setItem(slot++, itemL(icon, "§c" + h.type() + ": §f" + h.player(), lore));
+                }
+                if (rows.isEmpty()) inv.setItem(22, item(Material.LIME_DYE, "§a✔ Nothing on record."));
+                inv.setItem(4, back());
+                pageButtons(admin, inv, page, rows.size() > 45);
+                admin.openInventory(inv);
+            });
+        });
+    }
+
+    private void openReports(Player admin, int page) {
+        async(() -> {
+            List<ModerationStore.Report> rows;
+            try { rows = store.openReports(46, page * 45); }
+            catch (SQLException e) { e.printStackTrace(); return; }
+            sync(() -> {
+                Inventory inv = Bukkit.createInventory(null, 54, T_REPORTS);
+                stripe(inv, Material.BLACK_STAINED_GLASS_PANE, 0, 8);
+                int slot = 9;
+                for (ModerationStore.Report rep : rows) {
+                    if (slot >= 54) break;
+                    inv.setItem(slot++, item(Material.PAPER, "§c§l" + rep.target(), "§7Reason: §f" + rep.reason(),
+                            "§7Reported by: §f" + rep.reporter(), "§7Date: §f" + formatTime(rep.time()),
+                            "", "§8▸ Left click: open profile", "§8▸ Right click: mark as solved"));
+                }
+                if (rows.isEmpty()) inv.setItem(22, item(Material.LIME_DYE, "§a✔ No open reports."));
+                inv.setItem(4, back());
+                viewReports.put(admin.getUniqueId(), rows);
+                pageButtons(admin, inv, page, rows.size() > 45);
                 admin.openInventory(inv);
             });
         });
@@ -845,9 +1076,22 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         ItemStack cl = e.getCurrentItem();
         if (cl == null || cl.getType() == Material.AIR || !cl.hasItemMeta()) return;
         Material m = cl.getType();
+        if (m.name().endsWith("_GLASS_PANE")) return; // background
         String dn = ChatColor.stripColor(cl.getItemMeta().getDisplayName());
 
         sfx(p, Sound.UI_BUTTON_CLICK, 0.5f, 1.2f);
+
+        if (!p.hasPermission("sentinel.use")) { p.closeInventory(); noPerms(p); return; }
+
+        // Page arrows (player list, history, audit log, reports)
+        if (m == Material.SPECTRAL_ARROW) {
+            int page = Math.max(0, viewPage.getOrDefault(p.getUniqueId(), 0) + (e.getRawSlot() == NEXT_SLOT ? 1 : -1));
+            if (title.startsWith(T_SELECT))       openPlayerList(p, title.substring(T_SELECT.length()), page);
+            else if (title.equals(T_AUDIT))       openHistory(p, null, page);
+            else if (title.startsWith(T_HISTORY)) openHistory(p, title.substring(T_HISTORY.length()), page);
+            else if (title.equals(T_REPORTS))     openReports(p, page);
+            return;
+        }
 
         // Owner-only menus: check again on every click, in case the permission was removed
         boolean ownerMenu = title.equals(T_SWPANEL) || title.startsWith(T_SWPROFILE) || title.startsWith(T_RANKPICK);
@@ -856,10 +1100,11 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         // ── HUB ───────────────────────────────────────────────────────────────
         if (title.equals(T_HUB)) {
             switch (m) {
-                case COMPASS         -> openPlayerList(p, "Intel");
-                case NETHERITE_AXE   -> openPlayerList(p, "Punish");
+                case COMPASS         -> openPlayerList(p, "Intel", 0);
+                case NETHERITE_AXE   -> openPlayerList(p, "Punish", 0);
                 case COMMAND_BLOCK   -> openServerOps(p);
-                case BOOK            -> openAuditLog(p);
+                case BOOK            -> openHistory(p, null, 0);
+                case BELL            -> openReports(p, 0);
                 case ORANGE_BANNER   -> { if (p.hasPermission("sentinel.owner")) openStaffWarnPanel(p); else noPerms(p); }
                 case ENDER_EYE       -> doVanish(p);
                 case GHAST_SPAWN_EGG -> { togSet(ghostMode, p); openHub(p); p.sendMessage(prefix + (ghostMode.contains(p.getUniqueId()) ? "§aGhost Mode ON" : "§cGhost Mode OFF")); }
@@ -873,9 +1118,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         else if (title.equals(T_OPS)) {
             switch (m) {
                 case ARROW     -> openHub(p);
-                case IRON_DOOR -> { maintenance = !maintenance; openServerOps(p); staffAnnounce(prefix + "Maintenance: " + (maintenance ? "§aON" : "§cOFF") + " §7— §f" + p.getName()); }
-                case PAPER     -> { chatLocked  = !chatLocked;  openServerOps(p); staffAnnounce(prefix + "Chat: " + (chatLocked ? "§cLOCKED" : "§aOPEN") + " §7— §f" + p.getName()); }
-                case SUNFLOWER -> { p.getWorld().setTime(1000); p.getWorld().setStorm(false); p.sendMessage(prefix + "§aDay set, storm cleared."); }
+                case IRON_DOOR -> { maintenance = !maintenance; saveServerFlag("maintenance", maintenance); openServerOps(p); staffAnnounce(prefix + "Maintenance: " + (maintenance ? "§aON" : "§cOFF") + " §7— §f" + p.getName()); }
+                case PAPER     -> { chatLocked  = !chatLocked;  saveServerFlag("chat-lock", chatLocked); openServerOps(p); staffAnnounce(prefix + "Chat: " + (chatLocked ? "§cLOCKED" : "§aOPEN") + " §7— §f" + p.getName()); }
+                case SUNFLOWER -> { p.getWorld().setTime(1000); p.getWorld().setStorm(false); p.getWorld().setThundering(false); p.sendMessage(prefix + "§aDay set, storm cleared."); }
                 case BARRIER   -> {
                     int count = 0;
                     for (Entity ent : p.getWorld().getEntities()) {
@@ -903,9 +1148,11 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         // ── INTEL / DOSSIER ───────────────────────────────────────────────────
         else if (title.startsWith(T_INTEL)) {
             String target = title.substring(T_INTEL.length());
-            Player t = Bukkit.getPlayer(target);
-            if (m == Material.ARROW)         { openPlayerList(p, "Intel"); return; }
+            Player t = Bukkit.getPlayerExact(target);
+            if (m == Material.ARROW)         { openPlayerList(p, "Intel", 0); return; }
             if (m == Material.NETHERITE_AXE) { openPunishMenu(p, target);  return; }
+            if (m == Material.BOOK)          { openHistory(p, target, 0); return; }
+            if (m == Material.MAP || m == Material.PLAYER_HEAD) return;
             if (m == Material.WRITABLE_BOOK) { requestInput(p, "note", target); p.closeInventory(); return; }
             if (t != null) {
                 switch (m) {
@@ -920,11 +1167,16 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         // ── PUNISH MENU ───────────────────────────────────────────────────────
         else if (title.startsWith(T_PUNISH)) {
             String target = title.substring(T_PUNISH.length());
-            Player t = Bukkit.getPlayer(target);
+            Player t = Bukkit.getPlayerExact(target);
             if (m == Material.ARROW)       { openDossier(p, target); return; }
-            if (m == Material.RED_BANNER)  { openBanLength(p, target); return; }
+            if (m == Material.RED_BANNER)  { openLength(p, target, true); return; }
             if (m == Material.MILK_BUCKET) { doUnban(target, p); return; }
+            if (m == Material.NAME_TAG)    { openLength(p, target, false); return; }
+            if (m == Material.LIME_DYE)    { doUnmute(target, p); return; }
+            if (m == Material.YELLOW_BANNER) { requestInput(p, "warn", target); p.closeInventory(); return; }
+            if (m == Material.PLAYER_HEAD || m == Material.BARRIER) return;
             if (t == null) { p.sendMessage(prefix + "§c" + target + " went offline."); return; }
+            if (m != Material.GOLDEN_APPLE && protectedFrom(t.getUniqueId(), p)) return;
 
             int smiteCount  = getConfig().getInt("punishments.divine-smite.strike-count", 2);
             int smiteDelay  = getConfig().getInt("punishments.divine-smite.delay-ticks", 8);
@@ -936,11 +1188,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             double launchY  = getConfig().getDouble("punishments.sky-launch.velocity-y", 5.5);
 
             switch (m) {
-                case TNT -> {
-                    t.kickPlayer(color(kickMessage));
-                    if (broadcastKicks) staffAnnounce(prefix + "§c" + p.getName() + " §7kicked §c" + t.getName());
-                    sfx(p, Sound.ENTITY_TNT_PRIMED);
-                }
+                case TNT              -> doKick(t, "", p);
                 case PACKED_ICE       -> { doFreeze(t, p);     openPunishMenu(p, target); }
                 case OBSIDIAN         -> { doShadowJail(t, p); openPunishMenu(p, target); }
                 case FEATHER          -> { t.setVelocity(t.getVelocity().setY(launchY)); sfx(t, Sound.ENTITY_FIREWORK_ROCKET_LAUNCH); p.sendMessage(prefix + "§fSky Launch → §f" + t.getName()); }
@@ -979,20 +1227,28 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         else if (title.startsWith(T_RANKPICK)) {
             String target = title.substring(T_RANKPICK.length());
             if (m == Material.ARROW) { openStaffWarnProfile(p, target); return; }
-            String rank = dn.toLowerCase().trim();
-            if (rankHierarchy.contains(rank)) { executeDemotion(target, rank, p); p.closeInventory(); }
+            for (String rank : rankHierarchy) if (rank.equalsIgnoreCase(dn.trim())) {
+                executeDemotion(target, rank, p);
+                p.closeInventory();
+                return;
+            }
         }
 
-        // ── BAN LENGTH ────────────────────────────────────────────────────────
-        else if (title.startsWith(T_BANTIME)) {
-            String target = title.substring(T_BANTIME.length());
+        // ── BAN / MUTE LENGTH ────────────────────────────────────────────────────────
+        else if (title.startsWith(T_BANTIME) || title.startsWith(T_MUTETIME)) {
+            boolean ban = title.startsWith(T_BANTIME);
+            String target = title.substring((ban ? T_BANTIME : T_MUTETIME).length());
             int slot = e.getRawSlot();
             if (m == Material.ARROW)       { openPunishMenu(p, target); return; }
-            if (slot == BAN_PERM_SLOT)     { openBanConfirm(p, target); return; }
-            for (int i = 0; i < BAN_SLOTS.length; i++) {
-                if (slot == BAN_SLOTS[i]) {
+            if (slot == PERM_SLOT)     {
+                if (ban) openBanConfirm(p, target);
+                else { p.closeInventory(); requestTimedReason(p, "mute", target, 0, "permanent"); }
+                return;
+            }
+            for (int i = 0; i < TIME_SLOTS.length; i++) {
+                if (slot == TIME_SLOTS[i]) {
                     p.closeInventory();
-                    requestBanReason(p, target, Durations.parse(BAN_TOKENS[i]), BAN_LABELS[i]);
+                    requestTimedReason(p, ban ? "ban" : "mute", target, Durations.parse(TIME_TOKENS[i]), TIME_LABELS[i]);
                     return;
                 }
             }
@@ -1001,14 +1257,42 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         // ── PERMANENT BAN CONFIRMATION ────────────────────────────────────────
         else if (title.startsWith(T_BANCONF)) {
             String target = title.substring(T_BANCONF.length());
-            if (m == Material.RED_CONCRETE)  { p.closeInventory(); requestBanReason(p, target, 0, "permanent"); return; }
-            if (m == Material.LIME_CONCRETE) { openBanLength(p, target); }
+            if (m == Material.RED_CONCRETE)  { p.closeInventory(); requestTimedReason(p, "ban", target, 0, "permanent"); return; }
+            if (m == Material.LIME_CONCRETE) { openLength(p, target, true); }
         }
 
         // ── AUDIT LOG ─────────────────────────────────────────────────────────
         else if (title.equals(T_AUDIT)) {
             if (m == Material.ARROW) openHub(p);
         }
+
+        // ── PLAYER HISTORY ────────────────────────────────────────────────────
+        else if (title.startsWith(T_HISTORY)) {
+            if (m == Material.ARROW) openDossier(p, title.substring(T_HISTORY.length()));
+        }
+
+        // ── REPORTS ───────────────────────────────────────────────────────────
+        else if (title.equals(T_REPORTS)) {
+            if (m == Material.ARROW) { openHub(p); return; }
+            List<ModerationStore.Report> shown = viewReports.getOrDefault(p.getUniqueId(), List.of());
+            int index = e.getRawSlot() - 9;
+            if (m != Material.PAPER || index < 0 || index >= shown.size()) return;
+            ModerationStore.Report rep = shown.get(index);
+            if (!e.isRightClick()) { openDossier(p, rep.target()); return; }
+            write(() -> {
+                boolean closed = store.closeReport(rep.id(), p.getName());
+                sync(() -> {
+                    p.sendMessage(prefix + (closed ? "§aReport solved." : "§7Someone else already solved it."));
+                    openReports(p, 0);
+                });
+            });
+        }
+    }
+
+    /** Dragging items across a menu is a different event from clicking, so it needs its own guard. */
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInventoryDrag(InventoryDragEvent e) {
+        if (LegacyComponentSerializer.legacySection().serialize(e.getView().title()).startsWith("§0Sentinel")) e.setCancelled(true);
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1016,7 +1300,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     // ══════════════════════════════════════════════════════════════════════════
 
     /** Bans a player. durationMs = 0 means permanent. The length is chosen in the Ban Length menu. */
-    private void doBan(String target, String reasonInput, long durationMs, Player admin) {
+    private void doBan(String target, String reasonInput, long durationMs, CommandSender admin) {
         if (target.equalsIgnoreCase(admin.getName())) {
             admin.sendMessage(prefix + "§cYou can't ban yourself.");
             return;
@@ -1031,6 +1315,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             try {
                 String uuid = uuidOf(target);
                 if (uuid == null) { sync(() -> admin.sendMessage(prefix + "§cPlayer not found in the database. They must have joined at least once.")); return; }
+                if (protectedFrom(UUID.fromString(uuid), admin)) return;
                 try (PreparedStatement ps = db.prepareStatement(
                         "INSERT OR REPLACE INTO bans (uuid,reason,banned_by,timestamp,expires) VALUES (?,?,?,?,?)")) {
                     ps.setString(1, uuid); ps.setString(2, fReason);
@@ -1038,8 +1323,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                     if (expires == null) ps.setNull(5, Types.INTEGER); else ps.setLong(5, expires);
                     ps.executeUpdate();
                 }
+                store.addHistory(uuid, "BAN", fReason, admin.getName(), System.currentTimeMillis(), expires);
                 sync(() -> {
-                    Player t = Bukkit.getPlayer(target);
+                    Player t = Bukkit.getPlayer(UUID.fromString(uuid));
                     String screen = color(banMessage.replace("%reason%", fReason)
                             .replace("%player%", target).replace("%expires%", until));
                     if (t != null) t.kickPlayer(screen);
@@ -1052,13 +1338,14 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         });
     }
 
-    private void doUnban(String target, Player admin) {
+    private void doUnban(String target, CommandSender admin) {
         async(() -> {
             try {
                 String uuid = uuidOf(target);
                 if (uuid == null) { sync(() -> admin.sendMessage(prefix + "§cPlayer not found.")); return; }
                 try (PreparedStatement ps = db.prepareStatement("DELETE FROM bans WHERE uuid=?")) {
                     ps.setString(1, uuid); int rows = ps.executeUpdate();
+                    if (rows > 0) store.addHistory(uuid, "UNBAN", "", admin.getName(), System.currentTimeMillis(), null);
                     sync(() -> {
                         if (rows > 0) { admin.sendMessage(prefix + "§a§lUNBANNED: §f" + target); staffAnnounce(prefix + "§a" + target + " §7unbanned by §f" + admin.getName()); }
                         else admin.sendMessage(prefix + "§c" + target + " is not banned.");
@@ -1068,8 +1355,114 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         });
     }
 
+    /** durationMs = 0 means permanent. */
+    private void doMute(String target, String reasonInput, long durationMs, CommandSender admin) {
+        if (target.equalsIgnoreCase(admin.getName())) { admin.sendMessage(prefix + "§cYou can't mute yourself."); return; }
+        String reason = reasonInput.isBlank() ? "No reason given" : reasonInput.trim();
+        write(() -> {
+            String id = uuidOf(target);
+            if (id == null) { sync(() -> admin.sendMessage(prefix + "§cPlayer not found. They must have joined at least once.")); return; }
+            UUID uuid = UUID.fromString(id);
+            if (protectedFrom(uuid, admin)) return;
+            long now = System.currentTimeMillis();
+            Long expires = durationMs > 0 ? now + durationMs : null;
+            ModerationStore.Mute mute = new ModerationStore.Mute(reason, admin.getName(), expires);
+            store.saveMute(uuid, mute);
+            store.addHistory(id, "MUTE", reason, admin.getName(), now, expires);
+            mutes.put(uuid, mute);
+            sync(() -> {
+                String length = durationMs > 0 ? Durations.format(durationMs) : "Permanent";
+                Player t = Bukkit.getPlayer(uuid);
+                if (t != null) t.sendMessage(muteText(mute));
+                if (getConfig().getBoolean("broadcast.mutes", true))
+                    staffAnnounce(prefix + "§6§lMUTE §8» §f" + target + " §7by §f" + admin.getName() + "§7 — " + reason + " §8(" + length + ")");
+                admin.sendMessage(prefix + "§6Muted §f" + target + " §8(" + length + ")");
+            });
+        });
+    }
+
+    private void doUnmute(String target, CommandSender admin) {
+        write(() -> {
+            String id = uuidOf(target);
+            if (id == null) { sync(() -> admin.sendMessage(prefix + "§cPlayer not found.")); return; }
+            UUID uuid = UUID.fromString(id);
+            boolean was = activeMute(uuid) != null;
+            mutes.remove(uuid);
+            store.deleteMute(uuid);
+            if (was) store.addHistory(id, "UNMUTE", "", admin.getName(), System.currentTimeMillis(), null);
+            sync(() -> {
+                admin.sendMessage(prefix + (was ? "§aUnmuted §f" + target : "§c" + target + " is not muted."));
+                Player t = Bukkit.getPlayer(uuid);
+                if (was && t != null) t.sendMessage(prefix + "§aYou can talk again.");
+            });
+        });
+    }
+
+    /** The player's mute, or null if they are not muted (or it already ended). */
+    private ModerationStore.Mute activeMute(UUID player) {
+        ModerationStore.Mute m = mutes.get(player);
+        if (m == null || m.active(System.currentTimeMillis())) return m;
+        mutes.remove(player, m); // the database row is deleted on the next start
+        return null;
+    }
+
+    private String muteText(ModerationStore.Mute m) {
+        String left = m.expires() == null ? "Permanent" : Durations.format(m.expires() - System.currentTimeMillis());
+        return prefix + color(getConfig().getString("messages.muted", "&cYou are muted. &7Reason: &f%reason% &7Time left: &f%expires%")
+                .replace("%expires%", left)).replace("%reason%", m.reason());
+    }
+
+    private void doKick(Player t, String reason, CommandSender by) {
+        if (protectedFrom(t.getUniqueId(), by)) return;
+        history(t.getUniqueId(), "KICK", reason, by);
+        t.kickPlayer(color(kickMessage) + (reason.isBlank() ? "" : "\n§7Reason: §f" + reason));
+        by.sendMessage(prefix + "§cKicked §f" + t.getName());
+        if (broadcastKicks) staffAnnounce(prefix + "§c" + by.getName() + " §7kicked §c" + t.getName() + (reason.isBlank() ? "" : "§7 — " + reason));
+        sfx(by, Sound.ENTITY_TNT_PRIMED);
+    }
+
+    private void doWarn(String target, String reason, CommandSender by) {
+        write(() -> {
+            String id = uuidOf(target);
+            if (id == null) { sync(() -> by.sendMessage(prefix + "§cPlayer not found.")); return; }
+            if (protectedFrom(UUID.fromString(id), by)) return;
+            store.addHistory(id, "WARN", reason, by.getName(), System.currentTimeMillis(), null);
+            int total = store.countHistory(id, "WARN");
+            sync(() -> {
+                Player t = Bukkit.getPlayer(UUID.fromString(id));
+                if (t != null) {
+                    t.sendMessage(prefix + "§e§l⚠ You have been warned by staff. §7Reason: §f" + reason);
+                    sfx(t, Sound.BLOCK_NOTE_BLOCK_PLING, 1f, 0.3f);
+                }
+                by.sendMessage(prefix + "§eWarned §f" + target + " §7(warn #" + total + ")"
+                        + (t == null ? " §7They are offline, so they did not see it." : ""));
+                if (getConfig().getBoolean("broadcast.warns", true))
+                    staffAnnounce(prefix + "§e§lWARN §8» §f" + target + " §7by §f" + by.getName() + "§7 — " + reason);
+            });
+        });
+    }
+
+    private void history(UUID player, String type, String reason, CommandSender by) {
+        String name = by.getName();
+        long time = System.currentTimeMillis();
+        write(() -> store.addHistory(player.toString(), type, reason, name, time, null));
+    }
+
+    /** True (and tells the sender) when the target is protected and the sender is not an owner or the console. */
+    private boolean protectedFrom(UUID target, CommandSender by) {
+        Player online = Bukkit.getPlayer(target);
+        boolean isProtected = online != null ? isExempt(online) : exempt.contains(target);
+        if (!isProtected || !(by instanceof Player p) || p.hasPermission("sentinel.owner")) return false;
+        by.sendMessage(prefix + "§cYou can't punish that player: they are protected.");
+        return true;
+    }
+
+    private boolean isExempt(Player p) { return p.hasPermission("sentinel.exempt") || p.hasPermission("sentinel.owner"); }
+
     private void doFreeze(Player t, Player admin) {
         if (frozen.remove(t.getUniqueId())) {
+            saveFlag("frozen", t.getUniqueId(), false);
+            history(t.getUniqueId(), "UNFREEZE", "", admin);
             // Only release the position lock if the player is not also in Shadow Jail
             if (!shadowJail.contains(t.getUniqueId())) frozenAt.remove(t.getUniqueId());
             t.sendMessage(prefix + "§aYou have been unfrozen.");
@@ -1077,6 +1470,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             sfx(t, Sound.BLOCK_GLASS_BREAK);
         } else {
             frozen.add(t.getUniqueId());
+            saveFlag("frozen", t.getUniqueId(), true);
+            history(t.getUniqueId(), "FREEZE", "", admin);
+            t.leaveVehicle();
             frozenAt.put(t.getUniqueId(), t.getLocation().clone());
             t.sendMessage(prefix + "§b§lYou have been frozen by staff. Do not disconnect.");
             admin.sendMessage(prefix + "§bFrozen: §f" + t.getName());
@@ -1088,6 +1484,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     private void doShadowJail(Player t, Player admin) {
         if (shadowJail.remove(t.getUniqueId())) {
+            saveFlag("jailed", t.getUniqueId(), false);
+            history(t.getUniqueId(), "UNJAIL", "", admin);
             // Only release the position lock if the player is not also frozen
             if (!frozen.contains(t.getUniqueId())) frozenAt.remove(t.getUniqueId());
             t.removePotionEffect(PotionEffectType.BLINDNESS);
@@ -1095,6 +1493,9 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             admin.sendMessage(prefix + "§aShadow Jail OFF: §f" + t.getName());
         } else {
             shadowJail.add(t.getUniqueId());
+            saveFlag("jailed", t.getUniqueId(), true);
+            history(t.getUniqueId(), "JAIL", "", admin);
+            t.leaveVehicle();
             frozenAt.put(t.getUniqueId(), t.getLocation().clone());
             t.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 999999, 1, false, false));
             t.sendMessage(prefix + "§8§lYou are in Shadow Jail — under staff investigation.");
@@ -1106,10 +1507,12 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     private void doVanish(Player p) {
         if (vanished.remove(p.getUniqueId())) {
+            saveFlag("vanished", p.getUniqueId(), false);
             Bukkit.getOnlinePlayers().forEach(a -> a.showPlayer(this, p));
             p.sendMessage(prefix + "§cVanish OFF — You are now visible.");
         } else {
             vanished.add(p.getUniqueId());
+            saveFlag("vanished", p.getUniqueId(), true);
             Bukkit.getOnlinePlayers().forEach(a -> {
                 if (a != p && !canSeeVanished(a)) a.hidePlayer(this, p);
             });
@@ -1120,11 +1523,34 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     }
 
     private void doSpectate(Player admin, Player target) {
-        prevGM.put(admin.getUniqueId(), admin.getGameMode());
+        if (admin.equals(target)) { admin.sendMessage(prefix + "§cYou can't spectate yourself."); return; }
+        // Already spectating someone else: keep the original gamemode and place
+        if (prevGM.putIfAbsent(admin.getUniqueId(), admin.getGameMode()) == null) prevLoc.put(admin.getUniqueId(), admin.getLocation());
         admin.setGameMode(GameMode.SPECTATOR);
         admin.teleport(target);
         admin.sendMessage(prefix + "§7Spectating §f" + target.getName() + "§7. Use §f/sentinel §7to exit.");
     }
+
+    /** Puts the staff member back where they were, with the gamemode they had. */
+    private void stopSpectating(Player p) {
+        GameMode gm = prevGM.remove(p.getUniqueId());
+        Location back = prevLoc.remove(p.getUniqueId());
+        if (back != null) p.teleport(back);
+        if (gm != null) p.setGameMode(gm);
+    }
+
+    /** Someone who lost sentinel.use must not keep vanish, god mode, social spy, etc. */
+    private void removeStaffModes(Player p) {
+        UUID uid = p.getUniqueId();
+        ghostMode.remove(uid); staffChat.remove(uid); socialSpy.remove(uid); godMode.remove(uid); pendingInput.remove(uid);
+        if (vanished.remove(uid)) {
+            saveFlag("vanished", uid, false);
+            Bukkit.getOnlinePlayers().forEach(a -> a.showPlayer(this, p));
+        }
+        if (prevGM.containsKey(uid)) stopSpectating(p);
+    }
+
+    private void saveServerFlag(String id, boolean on) { write(() -> store.saveFlag("server", id, on)); }
 
     private void doAddStaffWarn(String target, String reason, Player owner) {
         async(() -> {
@@ -1139,6 +1565,8 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                     ps.executeUpdate();
                 }
 
+                store.addHistory(uuid, "STAFF WARN", reason, owner.getName(), System.currentTimeMillis(), null);
+
                 int total;
                 try (PreparedStatement pc = db.prepareStatement("SELECT COUNT(*) FROM staff_warns WHERE uuid=?")) {
                     pc.setString(1, uuid); ResultSet rc = pc.executeQuery();
@@ -1147,7 +1575,7 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
                 final int ft = total;
 
                 sync(() -> {
-                    Player t = Bukkit.getPlayer(target);
+                    Player t = Bukkit.getPlayerExact(target);
                     if (t != null) {
                         t.sendMessage(""); t.sendMessage("§e§l⚠ OFFICIAL STAFF WARNING ⚠");
                         t.sendMessage("§7Issued by: §f" + owner.getName());
@@ -1271,41 +1699,57 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
     // ══════════════════════════════════════════════════════════════════════════
 
     private void requestInput(Player p, String type, String target) {
-        pendingInput.put(p.getUniqueId(), new String[]{type, target});
+        pendingInput.put(p.getUniqueId(), new Pending(type, target, 0, System.currentTimeMillis()));
         p.sendMessage(prefix + switch (type) {
             case "staffwarn" -> "§6Type the §lstaff warn reason §6for §f" + target + "§6. Type §fcancel §6to abort.";
+            case "warn"      -> "§eType the §lwarn reason §efor §f" + target + "§e. Type §fcancel §eto abort.";
             case "note"      -> "§7Type the §lstaff note §7for §f" + target + "§7. Type §fcancel §7to abort.";
             default          -> "§7Enter text or type §fcancel§7:";
         });
     }
 
-    private void requestBanReason(Player p, String target, long durationMs, String label) {
-        pendingInput.put(p.getUniqueId(), new String[]{"ban", target, Long.toString(durationMs)});
-        p.sendMessage(prefix + "§cBanning §f" + target + "§c. Length: §f" + label + "§c.");
+    private void requestTimedReason(Player p, String type, String target, long durationMs, String label) {
+        pendingInput.put(p.getUniqueId(), new Pending(type, target, durationMs, System.currentTimeMillis()));
+        p.sendMessage(prefix + (type.equals("ban") ? "§cBanning §f" : "§cMuting §f") + target + "§c. Length: §f" + label + "§c.");
         p.sendMessage(prefix + "§7Now type the §creason §7in chat, for example: §fGriefing at spawn");
-        p.sendMessage(prefix + "§7Type §fcancel §7to stop without banning.");
+        p.sendMessage(prefix + "§7Type §fcancel §7to stop. This question closes after 1 minute.");
     }
 
     // ══════════════════════════════════════════════════════════════════════════
     //  EVENTS
     // ══════════════════════════════════════════════════════════════════════════
 
-    @EventHandler(priority = EventPriority.HIGHEST)
+    // LOWEST = before other plugins, so a ban reason or a muted message is not copied by chat bridges first
+    @EventHandler(priority = EventPriority.LOWEST)
     public void onChat(AsyncChatEvent e) {
         Player p = e.getPlayer();
         String msg = PlainTextComponentSerializer.plainText().serialize(e.message());
 
         // Pending reason input (ban/staffwarn/note)
-        if (pendingInput.containsKey(p.getUniqueId())) {
+        Pending ask = pendingInput.remove(p.getUniqueId());
+        if (ask != null) {
             e.setCancelled(true);
-            String[] data = pendingInput.remove(p.getUniqueId());
-            if (msg.equalsIgnoreCase("cancel")) { p.sendMessage(prefix + "§7Action cancelled."); return; }
-            if (!p.hasPermission(data[0].equals("staffwarn") ? "sentinel.owner" : "sentinel.use")) { noPerms(p); return; }
-            switch (data[0]) {
-                case "ban"       -> doBan(data[1], msg, data.length > 2 ? Long.parseLong(data[2]) : 0L, p);
-                case "staffwarn" -> doAddStaffWarn(data[1], msg, p);
-                case "note"      -> doSetNote(data[1], msg, p);
+            if (System.currentTimeMillis() - ask.askedAt() > PENDING_TIMEOUT_MS) {
+                p.sendMessage(prefix + "§7You took over a minute, so the " + ask.type() + " for §f" + ask.target()
+                        + " §7was cancelled. Your message was not sent.");
+                return;
             }
+            if (msg.trim().equalsIgnoreCase("cancel")) { p.sendMessage(prefix + "§7Action cancelled."); return; }
+            if (!p.hasPermission(ask.type().equals("staffwarn") ? "sentinel.owner" : "sentinel.use")) { noPerms(p); return; }
+            switch (ask.type()) {
+                case "ban"       -> doBan(ask.target(), msg, ask.durationMs(), p);
+                case "mute"      -> doMute(ask.target(), msg, ask.durationMs(), p);
+                case "warn"      -> doWarn(ask.target(), msg, p);
+                case "staffwarn" -> doAddStaffWarn(ask.target(), msg, p);
+                case "note"      -> doSetNote(ask.target(), msg, p);
+            }
+            return;
+        }
+
+        ModerationStore.Mute mute = activeMute(p.getUniqueId());
+        if (mute != null) {
+            e.setCancelled(true);
+            p.sendMessage(muteText(mute));
             return;
         }
 
@@ -1327,13 +1771,36 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    /** "/Essentials:MSG Bob hi" → "msg" */
+    static String commandName(String message) {
+        String name = message.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        if (name.startsWith("/")) name = name.substring(1);
+        return name.substring(name.indexOf(':') + 1);
+    }
+
+    private static Set<String> commandSet(List<String> names) {
+        Set<String> out = new HashSet<>();
+        for (String n : names) out.add(commandName(n));
+        return out;
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onRestrictedCommand(PlayerCommandPreprocessEvent e) {
+        Player p = e.getPlayer();
+        String name = commandName(e.getMessage());
+        ModerationStore.Mute mute = activeMute(p.getUniqueId());
+        if (mute != null && muteBlocked.contains(name)) {
+            e.setCancelled(true);
+            p.sendMessage(muteText(mute));
+        } else if (isLocked(p) && !freezeAllowed.contains(name)) {
+            e.setCancelled(true);
+            p.sendMessage(prefix + "§cYou can't use that command while you are frozen.");
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPrivateMsg(PlayerCommandPreprocessEvent e) {
-        String raw = e.getMessage().toLowerCase(Locale.ROOT);
-        if (raw.startsWith("/minecraft:")) raw = "/" + raw.substring("/minecraft:".length());
-        boolean privateMsg = false;
-        for (String c : PRIVATE_MSG_COMMANDS) if (raw.startsWith(c + " ")) { privateMsg = true; break; }
-        if (!privateMsg) return;
+        if (!e.getMessage().contains(" ") || !List.of(PRIVATE_MSG_COMMANDS).contains(commandName(e.getMessage()))) return;
         String spied = "§d§l[SocialSpy] §8" + e.getPlayer().getName() + " §7» §f" + e.getMessage();
         Bukkit.getOnlinePlayers().stream()
                 .filter(a -> socialSpy.contains(a.getUniqueId()) && !a.equals(e.getPlayer()))
@@ -1347,15 +1814,59 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         // Skip head-rotation-only movements
         if (from.getX() == to.getX() && from.getY() == to.getY() && from.getZ() == to.getZ()) return;
 
-        if (frozen.contains(p.getUniqueId()) || shadowJail.contains(p.getUniqueId())) {
-            Location lock = frozenAt.getOrDefault(p.getUniqueId(), from);
-            Location stay = lock.clone();
-            // Allow camera rotation, lock position
-            if (getConfig().getBoolean("freeze.allow-camera-rotation", true)) {
-                stay.setYaw(to.getYaw()); stay.setPitch(to.getPitch());
-            }
-            e.setTo(stay);
+        if (!isLocked(p)) return;
+        Location lock = frozenAt.computeIfAbsent(p.getUniqueId(), u -> from.clone());
+        // Let them fall: holding someone in mid-air makes the server kick them for flying
+        if (to.getY() < lock.getY()) lock.setY(to.getY());
+        if (to.getX() == lock.getX() && to.getZ() == lock.getZ() && to.getY() == lock.getY()) return;
+        Location stay = lock.clone();
+        // Allow camera rotation, lock position
+        if (getConfig().getBoolean("freeze.allow-camera-rotation", true)) {
+            stay.setYaw(to.getYaw()); stay.setPitch(to.getPitch());
         }
+        e.setTo(stay);
+    }
+
+    // ── Things a frozen or jailed player can't do ─────────────────────────────
+
+    private boolean isLocked(Entity e) {
+        return e instanceof Player p && (frozen.contains(p.getUniqueId()) || shadowJail.contains(p.getUniqueId()));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onLockedTeleport(PlayerTeleportEvent e) {
+        if (!isLocked(e.getPlayer()) || e.getTo() == null) return;
+        switch (e.getCause().name()) { // by name: some causes were renamed between versions
+            case "ENDER_PEARL", "CHORUS_FRUIT", "CONSUMABLE_EFFECT", "NETHER_PORTAL", "END_PORTAL", "END_GATEWAY" -> e.setCancelled(true);
+            default -> frozenAt.put(e.getPlayer().getUniqueId(), e.getTo().clone()); // moved by staff or a plugin: hold them there
+        }
+    }
+
+    @EventHandler
+    public void onLockedRespawn(PlayerRespawnEvent e) {
+        if (isLocked(e.getPlayer())) frozenAt.put(e.getPlayer().getUniqueId(), e.getRespawnLocation().clone());
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onLockedBreak(BlockBreakEvent e)     { if (isLocked(e.getPlayer())) e.setCancelled(true); }
+    @EventHandler(ignoreCancelled = true)
+    public void onLockedPlace(BlockPlaceEvent e)     { if (isLocked(e.getPlayer())) e.setCancelled(true); }
+    @EventHandler(ignoreCancelled = true)
+    public void onLockedDrop(PlayerDropItemEvent e)  { if (isLocked(e.getPlayer())) e.setCancelled(true); }
+    @EventHandler(ignoreCancelled = true)
+    public void onLockedVehicle(VehicleEnterEvent e) { if (isLocked(e.getEntered())) e.setCancelled(true); }
+    @EventHandler(ignoreCancelled = true)
+    public void onLockedAttack(EntityDamageByEntityEvent e) { if (isLocked(e.getDamager())) e.setCancelled(true); }
+    @EventHandler(priority = EventPriority.LOW)
+    public void onLockedInteract(PlayerInteractEvent e) { if (isLocked(e.getPlayer())) e.setCancelled(true); }
+
+    // ── Things that would give away vanished staff ────────────────────────────
+
+    @EventHandler(ignoreCancelled = true)
+    public void onVanishedPickup(EntityPickupItemEvent e) { if (vanished.contains(e.getEntity().getUniqueId())) e.setCancelled(true); }
+    @EventHandler(ignoreCancelled = true)
+    public void onVanishedTarget(EntityTargetLivingEntityEvent e) {
+        if (e.getTarget() != null && vanished.contains(e.getTarget().getUniqueId())) e.setCancelled(true);
     }
 
     @EventHandler
@@ -1394,14 +1905,21 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         Player p = e.getPlayer();
 
         if (maintenance && !p.hasPermission("sentinel.use")) {
+            silentQuit.add(p.getUniqueId());
+            e.joinMessage(null);
             p.kickPlayer(color(maintenanceMessage));
             return;
         }
 
+        if (!p.hasPermission("sentinel.use")) removeStaffModes(p);
+        boolean nowExempt = isExempt(p);
+        if (nowExempt ? exempt.add(p.getUniqueId()) : exempt.remove(p.getUniqueId())) saveFlag("exempt", p.getUniqueId(), nowExempt);
+
         // Re-apply vanish
         if (vanished.contains(p.getUniqueId())) {
-            Bukkit.getScheduler().runTaskLater(this, () ->
-                    Bukkit.getOnlinePlayers().forEach(a -> { if (a != p && !canSeeVanished(a)) a.hidePlayer(this, p); }), 1L);
+            e.joinMessage(null);
+            Bukkit.getOnlinePlayers().forEach(a -> { if (a != p && !canSeeVanished(a)) a.hidePlayer(this, p); });
+            p.sendMessage(prefix + "§7You joined silently: you are still vanished.");
         }
         // Hide vanished staff from this player
         if (!canSeeVanished(p)) {
@@ -1418,6 +1936,11 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
             p.addPotionEffect(new PotionEffect(PotionEffectType.BLINDNESS, 999999, 1, false, false));
             p.sendMessage(prefix + color(getConfig().getString("messages.shadow-jail-login", "&8You are still under staff investigation.")));
         }
+
+        if (p.hasPermission("sentinel.use")) write(() -> {
+            int open = store.countOpenReports();
+            if (open > 0) sync(() -> p.sendMessage(prefix + "§eOpen reports: §f" + open + "§e. See them in §f/sentinel§e."));
+        });
 
         // Upsert player data (async)
         String ip = p.getAddress() != null ? p.getAddress().getAddress().getHostAddress() : "unknown";
@@ -1437,9 +1960,10 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         Player p = e.getPlayer();
         UUID uid = p.getUniqueId();
         // Staff who leave while spectating would otherwise come back stuck in spectator mode
-        GameMode previous = prevGM.remove(uid);
-        if (previous != null) p.setGameMode(previous);
-        pendingInput.remove(uid);
+        if (prevGM.containsKey(uid)) stopSpectating(p);
+        pendingInput.remove(uid); viewPage.remove(uid); viewReports.remove(uid); frozenAt.remove(uid);
+        if (silentQuit.remove(uid) || vanished.contains(uid)) e.quitMessage(null);
+        if (isLocked(p)) staffAnnounce(prefix + "§c§l" + p.getName() + " §cdisconnected while frozen.");
         async(() -> {
             try (PreparedStatement ps = db.prepareStatement("UPDATE players SET last_seen=? WHERE uuid=?")) {
                 ps.setString(1, now()); ps.setString(2, uid.toString());
@@ -1454,7 +1978,13 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         if (!ghostMode.contains(e.getPlayer().getUniqueId())) return;
         if (e.getClickedBlock() != null && e.getClickedBlock().getState() instanceof Container c) {
             e.setCancelled(true);
-            e.getPlayer().openInventory(c.getInventory());
+            if (e.getHand() != EquipmentSlot.HAND) return; // the event also fires for the other hand
+            // Show a copy: opening the real container would move the lid and play the sound for everybody
+            ItemStack[] contents = c.getInventory().getContents();
+            Inventory view = Bukkit.createInventory(null, Math.min(54, (contents.length + 8) / 9 * 9), T_INSPECT);
+            for (int i = 0; i < contents.length && i < view.getSize(); i++)
+                if (contents[i] != null) view.setItem(i, contents[i].clone());
+            e.getPlayer().openInventory(view);
             if (getConfig().getBoolean("ghost.notify-on-inspect", true))
                 actionBar(e.getPlayer(), color(getConfig().getString("ghost.notify-message", "&8[Ghost] Silently inspecting container...")));
         }
@@ -1471,9 +2001,10 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
         getLogger().info(ChatColor.stripColor(msg));
     }
 
-    private void noPerms(Player p) { p.sendMessage(prefix + "§cYou don't have permission to do that."); }
+    private void noPerms(CommandSender p) { p.sendMessage(prefix + "§cYou don't have permission to do that."); }
     private void log(Level lvl, String msg) { getLogger().log(lvl, msg); }
     private void actionBar(Player p, String msg) { p.sendActionBar(LegacyComponentSerializer.legacySection().deserialize(msg)); }
+    private void sfx(CommandSender to, Sound s) { if (to instanceof Player p) sfx(p, s); }
     private void sfx(Player p, Sound s) { sfx(p, s, 1f, 1f); }
     private void sfx(Player p, Sound s, float v, float pit) { p.playSound(p.getLocation(), s, v, pit); }
     private String color(String s) { return s == null ? "" : ChatColor.translateAlternateColorCodes('&', s); }
@@ -1488,59 +2019,6 @@ public final class SentinelMC extends JavaPlugin implements Listener, TabComplet
 
     private void togSet(Set<UUID> set, Player p) {
         if (!set.remove(p.getUniqueId())) set.add(p.getUniqueId());
-    }
-
-    // ── Item Builders ─────────────────────────────────────────────────────────
-
-    private ItemStack item(Material m, String name, String... lore) {
-        ItemStack i = new ItemStack(m); ItemMeta meta = i.getItemMeta();
-        if (meta != null) {
-            meta.setDisplayName(name); meta.setLore(Arrays.asList(lore));
-            meta.addItemFlags(org.bukkit.inventory.ItemFlag.values());
-            i.setItemMeta(meta);
-        }
-        return i;
-    }
-
-    private ItemStack itemL(Material m, String name, List<String> lore) {
-        ItemStack i = new ItemStack(m); ItemMeta meta = i.getItemMeta();
-        if (meta != null) {
-            meta.setDisplayName(name); meta.setLore(lore);
-            meta.addItemFlags(org.bukkit.inventory.ItemFlag.values());
-            i.setItemMeta(meta);
-        }
-        return i;
-    }
-
-    private ItemStack tog(Material m, String name, boolean on, String... desc) {
-        List<String> lore = new ArrayList<>(Arrays.asList(desc));
-        lore.add(""); lore.add("§7Status: " + (on ? "§a● ACTIVE" : "§c● INACTIVE"));
-        lore.add(on ? "§8▸ Click to disable" : "§8▸ Click to enable");
-        return itemL(m, name, lore);
-    }
-
-    private ItemStack skull(String owner, String displayName, String... lore) {
-        ItemStack i = new ItemStack(Material.PLAYER_HEAD);
-        SkullMeta meta = (SkullMeta) i.getItemMeta();
-        if (meta != null) {
-            meta.setOwningPlayer(Bukkit.getOfflinePlayer(owner));
-            meta.setDisplayName(displayName); meta.setLore(Arrays.asList(lore));
-            meta.addItemFlags(org.bukkit.inventory.ItemFlag.values());
-            i.setItemMeta(meta);
-        }
-        return i;
-    }
-
-    private ItemStack glass(Material m) { return item(m, " "); }
-    private ItemStack back()            { return item(Material.ARROW, "§7« Back"); }
-
-    private void fill(Inventory inv, ItemStack g) {
-        for (int i = 0; i < inv.getSize(); i++) inv.setItem(i, g.clone());
-    }
-
-    private void stripe(Inventory inv, Material m, int from, int to) {
-        ItemStack g = glass(m);
-        for (int i = from; i <= to; i++) inv.setItem(i, g.clone());
     }
 
     private void printBanner() {

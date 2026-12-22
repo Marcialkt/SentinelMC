@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.3.0-beta.1
+
+### New
+- **Mutes**, temporary or permanent, from the Punish menu. They block chat and private message commands (`mute.blocked-commands`), work on offline players and survive restarts.
+- **Player reports.** `/report <player> <reason>` alerts online staff with a clickable message, and open reports wait in the hub until someone marks them as solved.
+- **Warns and punishment history.** Every ban, mute, kick, warn, freeze and jail is saved with who did it and when. Your existing bans and staff warns are imported.
+- **Commands for the console and for staff who prefer typing:** `/sentinel ban|unban|mute|unmute|kick|warn|history`.
+- Freeze, Shadow Jail, vanish, maintenance mode and chat lock now survive a restart.
+- Protected players: owners, and anyone with `sentinel.exempt`, can only be punished by an owner or the console.
+- The player list has pages, so servers with more than 45 players can reach everyone.
+- Staff are told when a frozen player disconnects.
+
+### Fixed
+- **The wrong player could be punished.** With `Alex` offline and `Alexander` online, punishing `Alex` hit `Alexander`. Names must now match exactly.
+- **The audit log was always empty**, because the background filled every slot.
+- Staff who lost `sentinel.use` kept vanish, god mode, staff chat and social spy. They now lose them at once.
+- Frozen players could still break blocks, attack, drop items, use commands, ride vehicles and escape with ender pearls. Players frozen in mid-air were kicked for flying.
+- Vanished staff were given away by join and quit messages, by mobs and by picking up items.
+- Ghost Mode moved the chest lid and played the sound for everyone. It now shows a view-only copy of the container.
+- Leaving spectator mode left you at the target's position. You now go back to where you were.
+- A forgotten "type the reason" question used your next chat message, even hours later. It now closes after 1 minute.
+- Opening the profile of a name that never joined could block the server on a web lookup. It now says they never joined.
+- Bans and warns made just before `/stop` could be lost.
+- Demotion ignored ranks with capital letters in `rank-hierarchy`.
+- Items could be lost by dragging them across a menu.
+
+### Project
+- CI now starts real Paper servers and tests the plugin with bot players (`e2e/`).
+
 ## 1.2.0-beta.1
 
 ### New

@@ -57,3 +57,35 @@ jobs:
           ./gradlew compileJava --no-daemon
           -PpaperApi=${{ matrix.paper }} -PjavaVersion=25
           -Porg.gradle.java.installations.fromEnv=JAVA_HOME_25_X64
+
+  # Starts real Paper servers with the jar and plays on them with bots (e2e/test.js).
+  e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { paper: "1.20.6", java: "21" }
+          - { paper: "1.21.11", java: "21" }
+          - { paper: "26.1.2", java: "25" }
+          # The bots do not speak this version yet: only start, console commands and stop
+          - { paper: "26.3", java: "25", args: "--no-bots" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: SentinelMC
+          path: jar
+      - run: npm install --no-audit --no-fund
+        working-directory: e2e
+      - name: Test on Paper ${{ matrix.paper }}
+        run: node e2e/test.js ${{ matrix.paper }} jar/*.jar ${{ matrix.args }}

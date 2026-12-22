@@ -20,4 +20,20 @@ public final class Durations {
             default  -> 0;
         };
     }
+
+    /** Short text for a length, with the two biggest units: "7d", "1d 3h", "12m 30s". */
+    public static String format(long ms) {
+        long sec = Math.max(1, (ms + 999) / 1000);
+        long[] size = {86_400, 3_600, 60, 1};
+        String[] unit = {"d", "h", "m", "s"};
+        StringBuilder out = new StringBuilder();
+        int parts = 0;
+        for (int i = 0; i < size.length && parts < 2; i++) {
+            long n = sec / size[i];
+            sec %= size[i];
+            if (n > 0) out.append(out.isEmpty() ? "" : " ").append(n).append(unit[i]);
+            if (!out.isEmpty()) parts++;
+        }
+        return out.toString();
+    }
 }

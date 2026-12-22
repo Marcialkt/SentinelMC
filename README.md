@@ -19,6 +19,7 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 ### 🔍 Intelligence Panel
 - Full player dossier: IP, first join, last seen, ban & warn status
 - **Alt account detection** — automatically finds players sharing an IP
+- Punishment history of every player: bans, mutes, kicks and warns, with who and when
 - Staff note system — attach private notes to any player profile
 
 ### ⚔️ Moderation Actions
@@ -27,6 +28,9 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 |--------|:------:|:-------:|
 | Ban (10m, 1h, 1d, 7d, 30d or permanent) | ✅ | ✅ |
 | Unban | ✅ | ✅ |
+| Mute (same lengths, blocks chat and `/msg`) | ✅ | ✅ |
+| Unmute | ✅ | ✅ |
+| Warn | ✅ | ✅ |
 | Kick | ✅ | — |
 | Freeze (movement lock) | ✅ | — |
 | Shadow Jail (blindness + lock) | ✅ | — |
@@ -43,11 +47,15 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 | Spectate (exit with /sentinel) | ✅ | — |
 
 ### 👤 Staff Personal Tools
-- **Vanish** — invisible to players, persists across reconnects
-- **Ghost Mode** — silently open any container without animation
+- **Vanish** — invisible to players, persists across reconnects and restarts, with no join or quit message
+- **Ghost Mode** — look inside any container (view only) with no sound or animation
 - **God Mode** — personal invincibility
 - **Social Spy** — monitor `/msg`, `/tell`, `/w`, `/whisper`, `/r`, `/reply` and more
 - **Staff Chat** — private channel, one click to toggle
+
+### 📣 Player Reports
+- Players use `/report <player> <reason>`; online staff get a clickable alert
+- Open reports wait in the hub until someone marks them as solved
 
 ### 🎖️ Staff Warn System *(Owner only)*
 - Issue official warnings to staff members, stored in database
@@ -64,7 +72,7 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 - Entity purge (drops, arrows, snowballs)
 
 ### 📋 Audit Log
-- Last 20 bans (with expiry) + staff warns in a single GUI
+- Every ban, mute, kick, warn, freeze and jail in one paged GUI
 
 ---
 
@@ -85,6 +93,8 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 | Permission | Description | Default |
 |------------|-------------|---------|
 | `sentinel.use` | Full access to the moderation GUI | `op` |
+| `sentinel.exempt` | Can only be punished by an owner or the console | `false` |
+| `sentinel.report` | Use `/report` | `true` |
 | `sentinel.owner` | Staff Warn panel + rank demotion | `false` |
 
 **Quick setup with LuckPerms:**
@@ -101,12 +111,21 @@ SentinelMC replaces a pile of separate moderation plugins with a single, polishe
 |---------|-------------|
 | `/sentinel` | Open the moderation hub |
 | `/sentinel <player>` | Open that player's profile directly |
+| `/sentinel ban <player> <length\|perm> [reason]` | Ban without the menu (`10m`, `2h`, `7d`, `2w`) |
+| `/sentinel mute <player> <length\|perm> [reason]` | Mute without the menu |
+| `/sentinel unban <player>` / `unmute <player>` | Undo it |
+| `/sentinel kick <player> [reason]` | Kick |
+| `/sentinel warn <player> <reason>` | Warn |
+| `/sentinel history <player>` | Punishment history |
+| `/report <player> <reason>` | Report a player to staff (everyone) |
 | `/sentinel reload` | Reload `config.yml` (needs `sentinel.owner`, works from console) |
 | `/sen` | Alias |
 | `/mod` | Alias |
 | `/staff` | Alias |
 
-> While spectating, `/sentinel` exits spectator mode and restores your previous gamemode.
+The commands with arguments also work from the server console.
+
+> While spectating, `/sentinel` puts you back where you were, with your previous gamemode.
 
 ### ⏳ Temporary bans
 Click **Ban** on a player and pick how long:

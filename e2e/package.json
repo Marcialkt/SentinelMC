@@ -1,0 +1,7 @@
+{
+  "name": "sentinelmc-e2e",
+  "private": true,
+  "description": "Starts a real Paper server and tests SentinelMC with bot players",
+  "scripts": { "test": "node test.js" },
+  "dependencies": { "mineflayer": "4.39.1" }
+}

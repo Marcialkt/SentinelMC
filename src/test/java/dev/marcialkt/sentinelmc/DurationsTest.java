@@ -28,4 +28,12 @@ class DurationsTest {
         assertEquals(0, Durations.parse(""));
         assertEquals(0, Durations.parse(null));
     }
+
+    @Test
+    void formatsTheTwoBiggestUnits() {
+        assertEquals("7d", Durations.format(Durations.parse("7d")));
+        assertEquals("1d 3h", Durations.format(27L * 3_600_000 + 5_000));
+        assertEquals("12m 30s", Durations.format(750_000));
+        assertEquals("1s", Durations.format(-5));
+    }
 }

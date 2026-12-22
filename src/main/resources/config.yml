@@ -44,6 +44,8 @@ staff-warns:
 broadcast:
   bans: true
   kicks: true
+  mutes: true
+  warns: true
   staff-warns: true
   freeze: true
   shadow-jail: true
@@ -51,13 +53,14 @@ broadcast:
 
 # ────────────────────────────────────────────────────────────
 #  MESSAGES
-#  Placeholders: %reason%, %player%, %expires% (ban screen)
+#  Placeholders: %reason%, %player%, %expires% (ban screen and muted)
 #  Use \n for line breaks.
 # ────────────────────────────────────────────────────────────
 messages:
   ban-screen: "&c&l☠ YOU ARE BANNED FROM THIS SERVER\n&7Reason: &f%reason%\n&7Expires: &f%expires%\n&7Contact staff to appeal."
   maintenance-kick: "&b&lServer Maintenance\n&7We'll be back soon. Stay tuned!"
   kick-screen: "&cYou have been kicked by a staff member."
+  muted: "&cYou are muted. &7Reason: &f%reason% &7Time left: &f%expires%"
   frozen-login: "&b&lYou are still frozen. Please wait for a staff member."
   shadow-jail-login: "&8You are still under staff investigation."
 
@@ -81,6 +84,23 @@ ghost:
 freeze:
   # Allow camera rotation (yaw/pitch) while position is locked.
   allow-camera-rotation: true
+
+  # Commands a frozen or jailed player can still use (to answer staff).
+  allowed-commands: [msg, tell, w, r, reply, helpop, report]
+
+# ────────────────────────────────────────────────────────────
+#  MUTE
+# ────────────────────────────────────────────────────────────
+mute:
+  # Commands a muted player can't use. Works with prefixes too (/essentials:msg).
+  blocked-commands: [msg, tell, w, whisper, m, message, r, reply, pm, dm, me, say, teammsg, tm, mail]
+
+# ────────────────────────────────────────────────────────────
+#  REPORTS  (/report <player> <reason>)
+# ────────────────────────────────────────────────────────────
+reports:
+  enabled: true
+  cooldown-seconds: 60
 
 # ────────────────────────────────────────────────────────────
 #  PUNISHMENTS
@@ -108,7 +128,7 @@ punishments:
 #  PLAYER LIST GUI
 # ────────────────────────────────────────────────────────────
 player-list:
-  max-display: 45      # Max players shown (1-45)
+  max-display: 45      # Players per page (1-45)
   sort-by: last_seen   # "last_seen" or "name"
 
 # ────────────────────────────────────────────────────────────
